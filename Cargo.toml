@@ -1,0 +1,36 @@
+[package]
+name = "pepeunit-client"
+version = "1.5.3"
+edition = "2024"
+rust-version = "1.89"
+description = "REST and MQTT client for Pepeunit Units"
+license = "AGPL-3.0-or-later"
+homepage = "https://pepeunit.com/"
+repository = "https://git.pepemoss.com/pepe/pepeunit/libs/pepeunit_rust_client.git"
+readme = "README.md"
+
+[dependencies]
+arc-swap = "1"
+async-trait = "0.1"
+base64 = "0.22"
+bytes = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
+flate2 = "1"
+openssl = "0.10"
+reqwest = { version = "0.13", default-features = false, features = ["native-tls", "json", "query"] }
+rumqttc = { package = "rumqttc-v4-next", version = "0.34", default-features = false, features = ["use-native-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["arbitrary_precision"] }
+sysinfo = { version = "0.37", default-features = false, features = ["system"] }
+tar = "0.4"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "rt", "sync", "time"] }
+uuid = { version = "1", features = ["serde"] }
+yaml-rust2 = { version = "0.13", default-features = false }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["net", "rt-multi-thread", "signal"] }
+
+[lints.rust]
+unsafe_code = "deny"

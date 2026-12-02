@@ -1,0 +1,121 @@
+use std::{
+    fs,
+    io::{Cursor, Write},
+};
+
+use base64::{Engine, engine::general_purpose::STANDARD};
+use flate2::{Compression, write::ZlibEncoder};
+use pepeunit_client::{
+    AesGcmCipher, IoTopics, LogLevel, Logger, PepeunitClient, QoS, RestartMode, Settings,
+    SettingsHandle, file_manager,
+};
+use serde_json::json;
+
+#[test]
+fn reads_typed_environment_and_requires_versioned_topics() {
+    let source = r#"
+PU_MQTT_PORT=1884
+PU_COMMIT_VERSION="00123"
+ENABLED=true
+RAW=device-01
+OBJECT='{"label":"Bob\'s device","value":3}'
+ARRAY='[null,1,false]'
+TEXT="first\nsecond"
+"#;
+    let settings = Settings::from_env(source).unwrap();
+    assert_eq!(settings.pu_mqtt_port, 1884);
+    assert_eq!(settings.pu_state_send_interval, 60);
+    assert_eq!(settings.pu_commit_version, "00123");
+    assert_eq!(settings.get("ENABLED"), Some(&json!(true)));
+    assert_eq!(settings.get("RAW"), Some(&json!("device-01")));
+    assert_eq!(
+        settings.get("OBJECT"),
+        Some(&json!({"label":"Bob's device","value":3}))
+    );
+    assert_eq!(settings.get("ARRAY"), Some(&json!([null, 1, false])));
+    assert_eq!(settings.get("TEXT"), Some(&json!("first\nsecond")));
+    assert!(Settings::from_env("VALUE=1\nVALUE=2").is_err());
+    assert!(Settings::from_env("VALUE='true'").is_err());
+
+    let topics = "version: 1\ninput:\n  update:\n    topic: unit.example/12345678-9abc-4def-8123-456789abcdef\n    qos: 1\noutput: {}\n";
+    let decoded = IoTopics::from_yaml(topics).unwrap();
+    let update = &decoded.input["update"];
+    assert_eq!(update.qos(), QoS::AtLeastOnce);
+    assert_eq!(decoded.input_name(update.topic()), Some("update"));
+    assert!(IoTopics::from_yaml(topics.replace("version: 1", "version: true")).is_err());
+    assert!(IoTopics::from_yaml(topics.replace("qos: 1", "qos: 2")).is_err());
+    assert!(IoTopics::from_yaml(topics.replace("unit.example/", "unit+#/")).is_err());
+}
+
+#[test]
+fn aes_gcm_accepts_the_wire_format_and_all_supported_key_sizes() {
+    let key = STANDARD.encode([0; 16]);
+    let encoded = "AAAAAAAAAAAAAAAA.WOL8zvp+MGE2fx1XpOdFWg==";
+    assert_eq!(AesGcmCipher::decode(encoded, &key).unwrap(), "");
+    for size in [16, 24, 32] {
+        let key = STANDARD.encode(vec![22; size]);
+        let encoded = AesGcmCipher::encode("Pepeunit 🐸", &key).unwrap();
+        assert_eq!(AesGcmCipher::decode(&encoded, &key).unwrap(), "Pepeunit 🐸");
+        assert!(AesGcmCipher::decode(&encoded, &STANDARD.encode(vec![21; size])).is_err());
+    }
+}
+
+#[tokio::test]
+async fn logger_filters_and_keeps_the_latest_entries() {
+    let directory = tempfile::tempdir().unwrap();
+    let settings = SettingsHandle::new(
+        Settings::from_env("PU_MIN_LOG_LEVEL=Info\nPU_MAX_LOG_LENGTH=2\n").unwrap(),
+    );
+    let logger = Logger::new(directory.path().join("log.ndjson"), settings, false);
+    logger.debug("ignored").await.unwrap();
+    logger.info("first").await.unwrap();
+    logger.warning("second").await.unwrap();
+    logger.critical("third").await.unwrap();
+    let entries = logger.get_full_log().await.unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].level, LogLevel::Warning);
+    assert_eq!(entries[1].text, "third");
+    logger.reset_log().await.unwrap();
+    assert_eq!(logger.iter_log().unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn firmware_reload_updates_the_installed_environment_after_validating_the_archive() {
+    let directory = tempfile::tempdir().unwrap();
+    let env = directory.path().join("device.env");
+    fs::write(&env, "PU_COMMIT_VERSION=old\n").unwrap();
+    let client = PepeunitClient::builder(&env, directory.path().join("log.ndjson"))
+        .restart_mode(RestartMode::EnvTopicsOnly)
+        .build()
+        .unwrap();
+
+    let mut archive = tar::Builder::new(Vec::new());
+    for (name, data) in [
+        (".env", &b"PU_COMMIT_VERSION=new\nINTERVAL=17\n"[..]),
+        ("program/main.rs", &b"fn main() {}\n"[..]),
+    ] {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(data.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        archive
+            .append_data(&mut header, name, Cursor::new(data))
+            .unwrap();
+    }
+    let mut zlib = ZlibEncoder::new(Vec::new(), Compression::best());
+    zlib.write_all(&archive.into_inner().unwrap()).unwrap();
+    let compressed = zlib.finish().unwrap();
+
+    let path = directory.path().join("firmware.tgz");
+    fs::write(&path, &compressed[..compressed.len() - 3]).unwrap();
+    assert!(client.update_device_program(&path).await.is_err());
+    assert_eq!(client.settings().pu_commit_version, "old");
+    assert!(!directory.path().join("program/main.rs").exists());
+
+    fs::write(&path, &compressed).unwrap();
+    client.update_device_program(&path).await.unwrap();
+    assert_eq!(client.settings().pu_commit_version, "new");
+    assert_eq!(file_manager::read_env(&env).unwrap()["INTERVAL"], 17);
+    assert!(directory.path().join("program/main.rs").is_file());
+    assert!(!path.exists());
+}
