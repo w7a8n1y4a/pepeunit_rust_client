@@ -28,7 +28,7 @@ pub struct Settings {
     pub pu_state_send_interval: u64,
     pub pu_min_log_level: String,
     pub pu_max_log_length: usize,
-    pub pu_commit_version: String,
+    pub pu_tag_version: String,
     #[serde(flatten)]
     pub custom: Map<String, Value>,
 }
@@ -50,7 +50,7 @@ impl Default for Settings {
             pu_state_send_interval: 60,
             pu_min_log_level: "Debug".into(),
             pu_max_log_length: 64,
-            pu_commit_version: String::new(),
+            pu_tag_version: String::new(),
             custom: Map::new(),
         }
     }

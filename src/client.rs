@@ -39,7 +39,6 @@ pub struct ClientBuilder {
     mqtt: Option<Arc<dyn MqttTransport>>,
     cycle_interval: Duration,
     restart_mode: RestartMode,
-    check_firmware_version: bool,
     console_log: bool,
 }
 
@@ -71,11 +70,6 @@ impl ClientBuilder {
 
     pub fn restart_mode(mut self, mode: RestartMode) -> Self {
         self.restart_mode = mode;
-        self
-    }
-
-    pub fn check_firmware_version(mut self, enabled: bool) -> Self {
-        self.check_firmware_version = enabled;
         self
     }
 
@@ -119,7 +113,6 @@ impl ClientBuilder {
                 last_state: StateMutex::new(None),
                 cycle_interval: self.cycle_interval,
                 restart_mode: self.restart_mode,
-                check_firmware_version: self.check_firmware_version,
             }
         });
         Ok(PepeunitClient(inner))
@@ -144,7 +137,6 @@ struct Inner {
     last_state: StateMutex<Option<Instant>>,
     cycle_interval: Duration,
     restart_mode: RestartMode,
-    check_firmware_version: bool,
 }
 
 type HandlerFuture = Pin<Box<dyn Future<Output = Result<()>> + Send>>;
@@ -169,7 +161,6 @@ impl PepeunitClient {
             mqtt: None,
             cycle_interval: Duration::from_millis(100),
             restart_mode: RestartMode::Exec,
-            check_firmware_version: true,
             console_log: true,
         }
     }
@@ -302,9 +293,9 @@ impl PepeunitClient {
         Ok(())
     }
 
-    pub async fn download_update(&self, path: impl AsRef<Path>) -> Result<()> {
+    pub async fn download_update(&self, asset_url: &str, path: impl AsRef<Path>) -> Result<()> {
         self.rest()?
-            .download_update(&self.settings(), path.as_ref())
+            .download_update(&self.settings(), asset_url, path.as_ref())
             .await
     }
 
@@ -334,22 +325,32 @@ impl PepeunitClient {
             .await
     }
 
-    pub async fn update_device_program(&self, archive_path: impl AsRef<Path>) -> Result<()> {
-        self.install_archive(archive_path.as_ref().to_owned(), None)
-            .await
-    }
-
-    async fn install_archive(
+    pub async fn update_device_program(
         &self,
-        archive_path: PathBuf,
-        directory: Option<tempfile::TempDir>,
+        asset_path: impl AsRef<Path>,
+        tag_name: &str,
     ) -> Result<()> {
+        let asset_path = asset_path.as_ref().to_owned();
+        let executable = std::env::current_exe()?;
+        let destination_executable = executable.clone();
         let guard = self.0.env_write.clone().lock_owned().await;
+        let staging = tempfile::tempdir()?;
+        let environment = staging.path().join(".env");
+        self.rest()?
+            .download_env(&self.settings(), &environment)
+            .await?;
         let client = self.clone();
+        let tag_name = tag_name.to_owned();
         tokio::task::spawn_blocking(move || {
             let _guard = guard;
-            let _directory = directory;
-            let installed = install_firmware(&archive_path, &client.0.env_path)?;
+            let _staging = staging;
+            let installed = install_firmware(
+                &asset_path,
+                &environment,
+                &client.0.env_path,
+                &tag_name,
+                &destination_executable,
+            )?;
             if client.0.restart_mode == RestartMode::EnvTopicsOnly {
                 client.0.settings.replace(installed);
                 *client.0.last_state.lock().expect("State lock poisoned") = None;
@@ -358,9 +359,9 @@ impl PepeunitClient {
         })
         .await??;
         match self.0.restart_mode {
-            RestartMode::Exec => self.restart_program().await?,
-            RestartMode::EnvTopicsOnly if self.0.rest.is_some() => self.refresh_io_topics().await?,
-            RestartMode::EnvTopicsOnly | RestartMode::NoRestart => {}
+            RestartMode::Exec => self.restart_from(&executable).await?,
+            RestartMode::EnvTopicsOnly => self.refresh_io_topics().await?,
+            RestartMode::NoRestart => {}
         }
         Ok(())
     }
@@ -520,19 +521,13 @@ impl PepeunitClient {
 
     async fn handle_update(&self, update: UpdateCommand) -> Result<()> {
         self.rest()?;
-        if update.pu_commit_version.is_empty() {
-            return Err(Error::Command(
-                "Update requires a non-empty pu_commit_version",
-            ));
-        }
-        if self.0.check_firmware_version
-            && update.pu_commit_version == self.settings().pu_commit_version
+        if update.pu_tag_version.is_empty()
+            || update.asset_name.is_empty()
+            || update.asset_url.is_empty()
         {
-            let _ = self
-                .logger()
-                .info("No update needed: current version equals target version")
-                .await;
-            return Ok(());
+            return Err(Error::Command(
+                "Update requires pu_tag_version, asset_name, and asset_url",
+            ));
         }
         let handler = self
             .0
@@ -544,15 +539,11 @@ impl PepeunitClient {
         if let Some(handler) = handler {
             return handler(self.clone(), update).await;
         }
-        if update.compiled_firmware_link.is_some() {
-            return Err(Error::Firmware(
-                "Compiled firmware requires a custom update handler",
-            ));
-        }
         let directory = tempfile::tempdir()?;
-        let archive = directory.path().join("firmware.tgz");
-        self.download_update(&archive).await?;
-        self.install_archive(archive, Some(directory)).await?;
+        let path = directory.path().join("firmware");
+        self.download_update(&update.asset_url, &path).await?;
+        self.update_device_program(&path, &update.pu_tag_version)
+            .await?;
         let _ = self.logger().info("Firmware update completed").await;
         Ok(())
     }
@@ -560,29 +551,26 @@ impl PepeunitClient {
     fn apply_env_update(&self, downloaded: &Path) -> Result<()> {
         let mut content = fs::read_to_string(downloaded)?;
         let mut values = file_manager::parse_env(&content)?;
-        let installed_version = match file_manager::read_env(&self.0.env_path) {
+        let version = match file_manager::read_env(&self.0.env_path) {
             Ok(values) => values
-                .get("PU_COMMIT_VERSION")
+                .get("PU_TAG_VERSION")
                 .and_then(serde_json::Value::as_str)
-                .map(str::to_owned),
-            Err(_) => Some(self.settings().pu_commit_version.clone()),
+                .unwrap_or_default()
+                .to_owned(),
+            Err(_) => self.settings().pu_tag_version.clone(),
         };
-        if let Some(version) = installed_version.filter(|version| !version.is_empty())
-            && values
-                .get("PU_COMMIT_VERSION")
-                .and_then(serde_json::Value::as_str)
-                != Some(&version)
+        if values
+            .get("PU_TAG_VERSION")
+            .and_then(serde_json::Value::as_str)
+            != Some(&version)
         {
-            let installed = format!("PU_COMMIT_VERSION={}\n", serde_json::to_string(&version)?);
+            let installed = format!("PU_TAG_VERSION={}\n", serde_json::to_string(&version)?);
             let remaining: Vec<_> = content
                 .split('\n')
-                .filter(|line| !line.starts_with("PU_COMMIT_VERSION="))
+                .filter(|line| !line.starts_with("PU_TAG_VERSION="))
                 .collect();
             content = installed + &remaining.join("\n");
-            values.insert(
-                "PU_COMMIT_VERSION".into(),
-                serde_json::Value::String(version),
-            );
+            values.insert("PU_TAG_VERSION".into(), serde_json::Value::String(version));
         }
         let settings = Settings::from_values(values)?;
         file_manager::write_atomic(&self.0.env_path, content.as_bytes())?;
@@ -591,9 +579,13 @@ impl PepeunitClient {
     }
 
     async fn restart_program(&self) -> Result<()> {
+        self.restart_from(&std::env::current_exe()?).await
+    }
+
+    async fn restart_from(&self, executable: &Path) -> Result<()> {
         self.stop_main_cycle();
         let _ = self.logger().info("Replacing current process").await;
-        replace_process()
+        replace_process(executable)
     }
 
     fn rest(&self) -> Result<&dyn RestTransport> {
@@ -615,30 +607,52 @@ async fn same_path(left: &Path, right: &Path) -> Result<bool> {
         == tokio::fs::canonicalize(&right).await.unwrap_or(right))
 }
 
-fn install_firmware(archive_path: &Path, env_path: &Path) -> Result<Settings> {
-    let directory = tempfile::tempdir()?;
-    file_manager::extract_pepeunit_archive(archive_path, directory.path())?;
-    let archive_env = directory.path().join(".env");
-    if !fs::symlink_metadata(&archive_env)?.is_file() {
-        return Err(Error::Firmware("Firmware .env must be a regular file"));
-    }
-    let content = fs::read_to_string(&archive_env)?;
+fn install_firmware(
+    asset: &Path,
+    environment: &Path,
+    env_path: &Path,
+    tag_name: &str,
+    executable: &Path,
+) -> Result<Settings> {
+    let content = fs::read_to_string(environment)?;
     let settings = Settings::from_env(&content)?;
-    fs::remove_file(archive_env)?;
-    let env_name = env_path
-        .file_name()
-        .ok_or(Error::Firmware("Installation .env requires a filename"))?;
-    match fs::remove_file(directory.path().join(env_name)) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
+    if settings.pu_tag_version != tag_name {
+        return Err(Error::Firmware(
+            "The selected tag changed during the update",
+        ));
     }
-    file_manager::copy_directory_contents(
-        directory.path(),
-        file_manager::parent_directory(env_path),
-    )?;
+    if file_manager::is_executable(asset)? {
+        file_manager::replace_executable(asset, executable)?;
+    } else {
+        let directory = tempfile::tempdir()?;
+        file_manager::extract_pepeunit_archive(asset, directory.path())?;
+        let env_name = env_path
+            .file_name()
+            .ok_or(Error::Firmware("Installation .env requires a filename"))?;
+        for name in [
+            std::ffi::OsStr::new(".env"),
+            env_name,
+            std::ffi::OsStr::new("io_topics.yml"),
+        ] {
+            match fs::remove_file(directory.path().join(name)) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        if fs::read_dir(directory.path())?
+            .next()
+            .transpose()?
+            .is_none()
+        {
+            return Err(Error::Firmware("Firmware archive is empty"));
+        }
+        file_manager::copy_directory_contents(
+            directory.path(),
+            file_manager::parent_directory(env_path),
+        )?;
+    }
     file_manager::write_atomic(env_path, content.as_bytes())?;
-    fs::remove_file(archive_path)?;
     Ok(settings)
 }
 
@@ -655,8 +669,8 @@ fn log_publisher(client: Weak<Inner>) -> LogPublisher {
     })
 }
 
-fn replace_process() -> Result<()> {
-    let mut command = Command::new(std::env::current_exe()?);
+fn replace_process(executable: &Path) -> Result<()> {
+    let mut command = Command::new(executable);
     command.args(std::env::args_os().skip(1));
     exec(command)
 }

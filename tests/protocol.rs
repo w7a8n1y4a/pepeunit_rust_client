@@ -4,7 +4,7 @@ use std::{
 };
 
 use base64::{Engine, engine::general_purpose::STANDARD};
-use flate2::{Compression, write::ZlibEncoder};
+use flate2::{Compression, write::GzEncoder};
 use pepeunit_client::{
     AesGcmCipher, IoTopics, LogLevel, Logger, PepeunitClient, QoS, RestartMode, Settings,
     SettingsHandle, file_manager,
@@ -15,7 +15,7 @@ use serde_json::json;
 fn reads_typed_environment_and_requires_versioned_topics() {
     let source = r#"
 PU_MQTT_PORT=1884
-PU_COMMIT_VERSION="00123"
+PU_TAG_VERSION="00123"
 ENABLED=true
 RAW=device-01
 OBJECT='{"label":"Bob\'s device","value":3}'
@@ -25,7 +25,7 @@ TEXT="first\nsecond"
     let settings = Settings::from_env(source).unwrap();
     assert_eq!(settings.pu_mqtt_port, 1884);
     assert_eq!(settings.pu_state_send_interval, 60);
-    assert_eq!(settings.pu_commit_version, "00123");
+    assert_eq!(settings.pu_tag_version, "00123");
     assert_eq!(settings.get("ENABLED"), Some(&json!(true)));
     assert_eq!(settings.get("RAW"), Some(&json!("device-01")));
     assert_eq!(
@@ -80,18 +80,59 @@ async fn logger_filters_and_keeps_the_latest_entries() {
 }
 
 #[tokio::test]
-async fn firmware_reload_updates_the_installed_environment_after_validating_the_archive() {
+async fn firmware_reload_uses_the_server_environment_after_validating_the_release_archive() {
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+        net::TcpListener,
+    };
+
     let directory = tempfile::tempdir().unwrap();
     let env = directory.path().join("device.env");
-    fs::write(&env, "PU_COMMIT_VERSION=old\n").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let domain = listener.local_addr().unwrap();
+    let token = "header.eyJ1dWlkIjoiMTIzNDU2NzgtOWFiYy00ZGVmLTgxMjMtNDU2Nzg5YWJjZGVmIn0.signature";
+    let base = format!("PU_DOMAIN={domain}\nPU_HTTP_TYPE=http\nPU_AUTH_TOKEN={token}\n");
+    fs::write(&env, format!("{base}PU_TAG_VERSION=old\n")).unwrap();
+    let server = tokio::spawn(async move {
+        for (endpoint, body) in [
+            ("env", format!("{base}PU_TAG_VERSION=new\nINTERVAL=17\n")),
+            ("env", format!("{base}PU_TAG_VERSION=new\nINTERVAL=17\n")),
+            ("io_topics", "version: 1\ninput: {}\noutput: {}\n".into()),
+        ] {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = BufReader::new(socket);
+            let mut line = String::new();
+            socket.read_line(&mut line).await.unwrap();
+            assert!(line.starts_with(&format!("GET /pepeunit/api/v1/units/{endpoint}/")));
+            loop {
+                line.clear();
+                assert!(socket.read_line(&mut line).await.unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            socket
+                .into_inner()
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len(),
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+        }
+    });
     let client = PepeunitClient::builder(&env, directory.path().join("log.ndjson"))
+        .enable_rest()
         .restart_mode(RestartMode::EnvTopicsOnly)
         .build()
         .unwrap();
 
     let mut archive = tar::Builder::new(Vec::new());
     for (name, data) in [
-        (".env", &b"PU_COMMIT_VERSION=new\nINTERVAL=17\n"[..]),
+        (".env", &b"PU_TAG_VERSION=from-archive\n"[..]),
         ("program/main.rs", &b"fn main() {}\n"[..]),
     ] {
         let mut header = tar::Header::new_gnu();
@@ -102,20 +143,21 @@ async fn firmware_reload_updates_the_installed_environment_after_validating_the_
             .append_data(&mut header, name, Cursor::new(data))
             .unwrap();
     }
-    let mut zlib = ZlibEncoder::new(Vec::new(), Compression::best());
-    zlib.write_all(&archive.into_inner().unwrap()).unwrap();
-    let compressed = zlib.finish().unwrap();
+    let mut gzip = GzEncoder::new(Vec::new(), Compression::best());
+    gzip.write_all(&archive.into_inner().unwrap()).unwrap();
+    let compressed = gzip.finish().unwrap();
 
-    let path = directory.path().join("firmware.tgz");
+    let path = directory.path().join("firmware.tar.gz");
     fs::write(&path, &compressed[..compressed.len() - 3]).unwrap();
-    assert!(client.update_device_program(&path).await.is_err());
-    assert_eq!(client.settings().pu_commit_version, "old");
+    assert!(client.update_device_program(&path, "new").await.is_err());
+    assert_eq!(client.settings().pu_tag_version, "old");
     assert!(!directory.path().join("program/main.rs").exists());
 
     fs::write(&path, &compressed).unwrap();
-    client.update_device_program(&path).await.unwrap();
-    assert_eq!(client.settings().pu_commit_version, "new");
+    client.update_device_program(&path, "new").await.unwrap();
+    assert_eq!(client.settings().pu_tag_version, "new");
     assert_eq!(file_manager::read_env(&env).unwrap()["INTERVAL"], 17);
     assert!(directory.path().join("program/main.rs").is_file());
-    assert!(!path.exists());
+    assert!(path.exists());
+    server.await.unwrap();
 }

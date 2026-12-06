@@ -1,4 +1,4 @@
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BaseInputTopic {
@@ -51,20 +51,9 @@ impl BaseOutputTopic {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct UpdateCommand {
-    pub pu_commit_version: String,
-    #[serde(
-        default,
-        deserialize_with = "present_string",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub compiled_firmware_link: Option<String>,
-}
-
-fn present_string<'de, D>(deserializer: D) -> std::result::Result<Option<String>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    String::deserialize(deserializer).map(Some)
+    pub pu_tag_version: String,
+    pub asset_url: String,
+    pub asset_name: String,
 }
 
 #[derive(Deserialize)]
@@ -97,16 +86,16 @@ mod tests {
     #[test]
     fn built_in_commands_enforce_payload_shape() {
         let command = serde_json::from_str::<BackendCommand>(
-            r#"{"command":"Update","pu_commit_version":"target","compiled_firmware_link":"https://example.com/image"}"#,
+            r#"{"command":"Update","pu_tag_version":"target","asset_url":"https://example.com/image","asset_name":"image"}"#,
         )
         .unwrap();
         assert_eq!(command.topic(), BaseInputTopic::Update);
         for invalid in [
             r#"{"command":"Update"}"#,
-            r#"{"command":"Update","pu_commit_version":"target","compiled_firmware_link":null}"#,
-            r#"{"command":"Update","pu_commit_version":"target","unknown":true}"#,
+            r#"{"command":"Update","pu_tag_version":"target","asset_url":null,"asset_name":"image"}"#,
+            r#"{"command":"Update","pu_tag_version":"target","unknown":true}"#,
             r#"{"command":"EnvUpdate","unknown":true}"#,
-            r#"{"command":"IOTopicsUpdate","pu_commit_version":"target"}"#,
+            r#"{"command":"IOTopicsUpdate","pu_tag_version":"target"}"#,
             r#"{"command":"LogSync","unknown":true}"#,
             r#"{"command":"Reset","unknown":true}"#,
         ] {

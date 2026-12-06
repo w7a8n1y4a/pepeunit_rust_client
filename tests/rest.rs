@@ -25,7 +25,7 @@ async fn run_requests() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let domain = listener.local_addr().unwrap();
     let env = format!(
-        "PU_DOMAIN={domain}\nPU_HTTP_TYPE=http\nPU_AUTH_TOKEN={TOKEN}\nPU_COMMIT_VERSION=installed\nINTERVAL=1\n",
+        "PU_DOMAIN={domain}\nPU_HTTP_TYPE=http\nPU_AUTH_TOKEN={TOKEN}\nPU_TAG_VERSION=installed\nINTERVAL=1\n",
     );
     let requests = [
         (
@@ -42,8 +42,10 @@ async fn run_requests() {
             "",
         ),
         (
-            format!("GET /pepeunit/api/v1/units/firmware/tgz/{UNIT}?wbits=9&level=9"),
-            "application/json",
+            format!(
+                "GET /pepeunit/api/v1/units/firmware/asset/{UNIT}?repository_tag_uuid={OUTPUT}&asset_name=linux.zip"
+            ),
+            "application/octet-stream",
             "firmware".into(),
             "",
         ),
@@ -75,7 +77,7 @@ async fn run_requests() {
             ),
             "application/json",
             format!(
-                r#"{{"count":1,"units":[{{"uuid":"{UNIT}","name":"Device","target_commit":"target"}}]}}"#
+                r#"{{"count":1,"units":[{{"uuid":"{UNIT}","name":"Device","target_tag":"target"}}]}}"#
             ),
             "",
         ),
@@ -96,7 +98,12 @@ async fn run_requests() {
                 }
                 headers.push(line.trim_end().to_owned());
             }
-            assert!(headers.contains(&format!("x-auth-token: {TOKEN}")));
+            if accept == "application/octet-stream" {
+                assert!(headers.contains(&format!("authorization: Bearer {TOKEN}")));
+            } else {
+                assert!(headers.contains(&format!("x-auth-token: {TOKEN}")));
+            }
+
             assert!(headers.contains(&format!("accept: {accept}")));
             if !expected_body.is_empty() {
                 let mut payload = vec![0; expected_body.len()];
@@ -124,12 +131,12 @@ async fn run_requests() {
         .build()
         .unwrap();
     client.download_env(&env_path).await.unwrap();
-    assert_eq!(client.settings().pu_commit_version, "installed");
+    assert_eq!(client.settings().pu_tag_version, "installed");
     assert_eq!(client.settings().get("INTERVAL").unwrap(), 37);
     assert_eq!(
         pepeunit_client::Settings::load_from_file(&env_path)
             .unwrap()
-            .pu_commit_version,
+            .pu_tag_version,
         "installed"
     );
     client.refresh_io_topics().await.unwrap();
@@ -139,7 +146,10 @@ async fn run_requests() {
     );
 
     let archive = directory.path().join("firmware.tgz");
-    client.download_update(&archive).await.unwrap();
+    client
+        .download_update(&format!("http://{domain}/pepeunit/api/v1/units/firmware/asset/{UNIT}?repository_tag_uuid={OUTPUT}&asset_name=linux.zip"), &archive)
+        .await
+        .unwrap();
     assert_eq!(std::fs::read(archive).unwrap(), b"firmware");
     client.set_state_storage("ready").await.unwrap();
     assert_eq!(client.get_state_storage().await.unwrap(), "ready");
@@ -161,7 +171,7 @@ async fn run_requests() {
         .await
         .unwrap();
     assert_eq!(units.units[0].name, "Device");
-    assert_eq!(units.units[0].attributes["target_commit"], "target");
+    assert_eq!(units.units[0].attributes["target_tag"], "target");
     assert_eq!(client.get_units_by_ios(&[], page).await.unwrap().count, 0);
     server.await.unwrap();
 }

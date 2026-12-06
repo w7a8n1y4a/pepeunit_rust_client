@@ -14,7 +14,7 @@ pub struct SystemState {
     pub mem_free: u64,
     pub mem_alloc: u64,
     pub freq: u64,
-    pub pu_commit_version: String,
+    pub pu_tag_version: String,
 }
 
 impl SystemState {
@@ -44,7 +44,7 @@ impl SystemState {
                 mem_free,
                 mem_alloc: system.total_memory().saturating_sub(mem_free),
                 freq,
-                pu_commit_version: settings.pu_commit_version.clone(),
+                pu_tag_version: settings.pu_tag_version.clone(),
             }
         })
         .await?)

@@ -16,7 +16,7 @@ Use a Tokio runtime with I/O and time enabled. On Linux, building with native TL
 
 ## Connect a Unit
 
-Save the Unit's `.env` from its firmware archive. Build the client, register handlers, and connect before running the periodic cycle.
+Save the Unit's `.env` from **Control → Unit files**. Build the client, register handlers, and connect before running the periodic cycle.
 
 ```rust,no_run
 use pepeunit_client::{MqttOptions, PepeunitClient, RestartMode};
@@ -60,7 +60,7 @@ With the [universal test Unit](https://git.pepemoss.com/pepe/pepeunit/units/univ
 
 The client processes `Update`, `EnvUpdate`, `IOTopicsUpdate`, `LogSync`, and `Reset` commands before calling the input handler. `EnvUpdate` reloads the settings while preserving the installed commit. The REST client uses the updated settings on each call, and MQTT uses the current token on reconnect. `IOTopicsUpdate` replaces input subscriptions and output addresses. The latest subscriptions are reapplied on reconnect.
 
-The default firmware updater downloads and installs the zlib-compressed tar archive. `RestartMode::Exec` restarts the running program, `EnvTopicsOnly` reloads the environment and topics, and `NoRestart` installs the files for the next start. `Reset` restarts the program. Set a custom update handler to install compiled firmware from the link in `UpdateCommand`.
+An `UpdateCommand` carries `pu_tag_version`, `asset_url`, and `asset_name`. The default updater downloads the selected asset and fetches `.env` separately. It extracts ZIP, TAR, and TAR.GZ, or replaces the current executable with a native binary. `RestartMode::Exec` starts the installed program, `EnvTopicsOnly` reloads configuration while the process stays up, and `NoRestart` prepares the files for the next start. Set a custom update handler for other installation layouts.
 
 ## License
 

@@ -2,8 +2,8 @@ use std::{path::Path, time::Duration};
 
 use async_trait::async_trait;
 use reqwest::{
-    Client, Method, RequestBuilder, Response,
-    header::{ACCEPT, HeaderValue},
+    Client, Method, RequestBuilder, Response, Url,
+    header::{ACCEPT, HeaderValue, LOCATION},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -60,7 +60,12 @@ pub struct Unit {
 
 #[async_trait]
 pub trait RestTransport: Send + Sync {
-    async fn download_update(&self, settings: &Settings, path: &Path) -> Result<()>;
+    async fn download_update(
+        &self,
+        settings: &Settings,
+        asset_url: &str,
+        path: &Path,
+    ) -> Result<()>;
 
     async fn download_env(&self, settings: &Settings, path: &Path) -> Result<()>;
 
@@ -91,9 +96,6 @@ pub struct PepeunitRestClient {
 }
 
 impl PepeunitRestClient {
-    const FIRMWARE_WINDOW_BITS: u8 = 9;
-    const FIRMWARE_COMPRESSION_LEVEL: u8 = 9;
-
     pub fn new() -> Result<Self> {
         let http = Client::builder()
             .connect_timeout(Duration::from_secs(5))
@@ -149,15 +151,59 @@ impl PepeunitRestClient {
 
 #[async_trait]
 impl RestTransport for PepeunitRestClient {
-    async fn download_update(&self, settings: &Settings, path: &Path) -> Result<()> {
-        let mut response = Self::send(
-            self.get_unit(settings, "firmware/tgz", "application/json")?
-                .query(&[
-                    ("wbits", Self::FIRMWARE_WINDOW_BITS),
-                    ("level", Self::FIRMWARE_COMPRESSION_LEVEL),
-                ]),
-        )
-        .await?;
+    async fn download_update(
+        &self,
+        settings: &Settings,
+        asset_url: &str,
+        path: &Path,
+    ) -> Result<()> {
+        let url =
+            Url::parse(asset_url).map_err(|_| Error::Firmware("Firmware asset URL is invalid"))?;
+        if !matches!(url.scheme(), "http" | "https")
+            || url.host().is_none()
+            || !url.username().is_empty()
+            || url.password().is_some()
+        {
+            return Err(Error::Firmware("Firmware asset URL is invalid"));
+        }
+        let api = Url::parse(&settings.base_url())
+            .map_err(|_| Error::Firmware("Instance REST URL is invalid"))?;
+        let same_origin = api.origin() == url.origin();
+        let request = self
+            .http
+            .get(url)
+            .header(ACCEPT, "application/octet-stream");
+        let request = if same_origin {
+            request.bearer_auth(&settings.pu_auth_token)
+        } else {
+            request
+        };
+        let mut response = request.send().await?;
+        for _ in 0..10 {
+            if !response.status().is_redirection() {
+                break;
+            }
+            let location = response
+                .headers()
+                .get(LOCATION)
+                .and_then(|value| value.to_str().ok())
+                .ok_or(Error::Firmware("Firmware redirect has no location"))?;
+            let url: Url = response
+                .url()
+                .join(location)
+                .map_err(|_| Error::Firmware("Firmware redirect URL is invalid"))?;
+            if !matches!(url.scheme(), "http" | "https")
+                || !url.username().is_empty()
+                || url.password().is_some()
+            {
+                return Err(Error::Firmware("Firmware redirect URL is invalid"));
+            }
+            response = self.http.get(url).send().await?;
+        }
+        let mut response = response.error_for_status()?;
+        if !response.status().is_success() {
+            return Err(Error::HttpStatus(response.status()));
+        }
         let parent = file_manager::parent_directory(path);
         tokio::fs::create_dir_all(parent).await?;
         let temporary = tempfile::NamedTempFile::new_in(parent)?;

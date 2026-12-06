@@ -1,10 +1,10 @@
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, BufRead, BufReader, Seek, Write},
+    io::{self, BufRead, BufReader, Read, Seek, Write},
     path::{Component, Path, PathBuf},
 };
 
-use flate2::{Decompress, FlushDecompress, Status};
+use flate2::read::MultiGzDecoder;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 use tempfile::NamedTempFile;
@@ -82,79 +82,110 @@ pub fn extract_pepeunit_archive(
     source: impl AsRef<Path>,
     destination: impl AsRef<Path>,
 ) -> Result<()> {
-    let mut compressed = BufReader::new(File::open(source)?);
-    let mut archive = tempfile::tempfile()?;
-    let mut decoder = Decompress::new(true);
-    let mut buffer = vec![0; 64 * 1024];
-    loop {
-        let input = compressed.fill_buf()?;
-        let read_before = decoder.total_in();
-        let written_before = decoder.total_out();
-        let status = decoder
-            .decompress(input, &mut buffer, FlushDecompress::None)
-            .map_err(|_| Error::Firmware("Invalid zlib stream"))?;
-        let consumed = (decoder.total_in() - read_before) as usize;
-        let written = (decoder.total_out() - written_before) as usize;
-        archive.write_all(&buffer[..written])?;
-        compressed.consume(consumed);
-        if status == Status::StreamEnd {
-            break;
-        }
-        if consumed == 0 && written == 0 {
-            return Err(Error::Firmware("Incomplete zlib stream"));
-        }
+    let mut source = BufReader::new(File::open(source)?);
+    let prefix = source.fill_buf()?;
+    if prefix.starts_with(b"PK") {
+        return extract_zip(source, destination.as_ref());
     }
-
-    archive.rewind()?;
-    for entry in tar::Archive::new(&mut archive).entries()? {
-        let entry = entry?;
-        let path = entry.path()?;
-        if !path
-            .components()
-            .all(|part| matches!(part, Component::Normal(_) | Component::CurDir))
-        {
+    let input: Box<dyn Read> = if prefix.starts_with(&[0x1f, 0x8b]) {
+        Box::new(MultiGzDecoder::new(source))
+    } else {
+        Box::new(source)
+    };
+    fs::create_dir_all(destination.as_ref())?;
+    let mut archive = tar::Archive::new(input);
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        check_archive_path(&entry.path()?)?;
+        let kind = entry.header().entry_type();
+        if !(kind.is_dir() || kind.is_file()) {
+            return Err(Error::Firmware(
+                "Firmware archives require regular files or directories",
+            ));
+        }
+        if !entry.unpack_in(destination.as_ref())? {
             return Err(Error::Firmware(
                 "Archive entry is outside the installation directory",
             ));
         }
-        let kind = entry.header().entry_type();
-        if kind.is_symlink() || kind.is_hard_link() {
-            let target = entry
-                .link_name()?
-                .ok_or(Error::Firmware("Archive link has no target"))?;
-            let parent = if kind.is_symlink() {
-                path.parent().unwrap_or(Path::new(""))
-            } else {
-                Path::new("")
-            };
-            check_link(parent, &target)?;
-        } else if !(kind.is_dir() || kind.is_file() || kind.is_contiguous() || kind.is_gnu_sparse())
-        {
-            return Err(Error::Firmware("Unsupported firmware archive entry type"));
-        }
     }
-    archive.rewind()?;
-    tar::Archive::new(archive).unpack(destination)?;
+    io::copy(&mut archive.into_inner(), &mut io::sink())?;
     Ok(())
 }
 
-fn check_link(parent: &Path, target: &Path) -> Result<()> {
-    let mut depth = parent
-        .components()
-        .filter(|part| matches!(part, Component::Normal(_)))
-        .count();
-    for part in target.components() {
-        match part {
-            Component::CurDir => {}
-            Component::Normal(_) => depth += 1,
-            Component::ParentDir if depth > 0 => depth -= 1,
-            _ => {
-                return Err(Error::Firmware(
-                    "Archive link points outside the installation directory",
-                ));
+fn extract_zip(source: BufReader<File>, destination: &Path) -> Result<()> {
+    let mut archive =
+        zip::ZipArchive::new(source).map_err(|_| Error::Firmware("Invalid firmware ZIP"))?;
+    for index in 0..archive.len() {
+        let mut entry = archive
+            .by_index(index)
+            .map_err(|_| Error::Firmware("Invalid firmware ZIP entry"))?;
+        let path = entry.enclosed_name().ok_or(Error::Firmware(
+            "Archive entry is outside the installation directory",
+        ))?;
+        check_archive_path(&path)?;
+        if entry.is_symlink() {
+            return Err(Error::Firmware(
+                "Firmware archives require regular files or directories",
+            ));
+        }
+        let target = destination.join(path);
+        if entry.is_dir() {
+            fs::create_dir_all(target)?;
+        } else {
+            fs::create_dir_all(parent_directory(&target))?;
+            let mut file = File::create(target)?;
+            io::copy(&mut entry, &mut file)?;
+            #[cfg(unix)]
+            if let Some(mode) = entry.unix_mode() {
+                use std::os::unix::fs::PermissionsExt;
+                file.set_permissions(fs::Permissions::from_mode(mode & 0o777))?;
             }
         }
     }
+    Ok(())
+}
+
+fn check_archive_path(path: &Path) -> Result<()> {
+    if path
+        .components()
+        .all(|part| matches!(part, Component::Normal(_) | Component::CurDir))
+        && !path.to_string_lossy().contains('\\')
+    {
+        Ok(())
+    } else {
+        Err(Error::Firmware(
+            "Archive entry is outside the installation directory",
+        ))
+    }
+}
+
+pub(crate) fn is_executable(path: &Path) -> Result<bool> {
+    let mut file = File::open(path)?;
+    let mut prefix = [0; 4];
+    match file.read_exact(&mut prefix) {
+        Ok(()) => Ok(prefix.starts_with(b"\x7fELF")
+            || prefix.starts_with(b"MZ")
+            || matches!(
+                prefix,
+                [0xfe, 0xed, 0xfa, 0xce]
+                    | [0xfe, 0xed, 0xfa, 0xcf]
+                    | [0xce, 0xfa, 0xed, 0xfe]
+                    | [0xcf, 0xfa, 0xed, 0xfe]
+                    | [0xca, 0xfe, 0xba, 0xbe]
+                    | [0xca, 0xfe, 0xba, 0xbf]
+            )),
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+pub(crate) fn replace_executable(source: &Path, destination: &Path) -> Result<()> {
+    let permissions = fs::metadata(destination)?.permissions();
+    let pending = NamedTempFile::new_in(parent_directory(destination))?;
+    fs::copy(source, pending.path())?;
+    fs::set_permissions(pending.path(), permissions)?;
+    pending.persist(destination).map_err(|error| error.error)?;
     Ok(())
 }
 
