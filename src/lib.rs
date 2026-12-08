@@ -25,6 +25,6 @@ pub use rest::{
     PageRequest, PepeunitRestClient, RestTransport, Unit, UnitIo, UnitIoPage, UnitPage,
 };
 pub use settings::{Settings, SettingsHandle};
-pub use system_state::SystemState;
+pub use system_state::{CpuState, MemoryState, NetworkState, SystemState, TimeState};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

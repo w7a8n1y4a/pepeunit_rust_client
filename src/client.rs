@@ -79,6 +79,7 @@ impl ClientBuilder {
     }
 
     pub fn build(self) -> Result<PepeunitClient> {
+        let started_at = Instant::now();
         if self.cycle_interval.is_zero() {
             return Err(Error::CycleInterval);
         }
@@ -95,6 +96,7 @@ impl ClientBuilder {
             let publish = self.mqtt.as_ref().map(|_| log_publisher(client.clone()));
             Inner {
                 env_path,
+                started_at,
                 rest,
                 mqtt: self.mqtt,
                 logger: Logger::with_publisher(
@@ -124,6 +126,7 @@ pub struct PepeunitClient(Arc<Inner>);
 
 struct Inner {
     env_path: PathBuf,
+    started_at: Instant,
     settings: SettingsHandle,
     topics: ArcSwap<IoTopics>,
     logger: Logger,
@@ -196,7 +199,7 @@ impl PepeunitClient {
     }
 
     pub async fn get_system_state(&self) -> Result<SystemState> {
-        SystemState::collect(self.settings()).await
+        SystemState::collect(self.settings(), self.0.started_at, self.0.env_path.clone()).await
     }
 
     pub async fn connect(&self) -> Result<()> {

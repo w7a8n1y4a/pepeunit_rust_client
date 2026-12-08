@@ -1,13 +1,14 @@
 use std::{
     fs,
     io::{Cursor, Write},
+    time::Instant,
 };
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use flate2::{Compression, write::GzEncoder};
 use pepeunit_client::{
     AesGcmCipher, IoTopics, LogLevel, Logger, PepeunitClient, QoS, RestartMode, Settings,
-    SettingsHandle, file_manager,
+    SettingsHandle, SystemState, file_manager,
 };
 use serde_json::json;
 
@@ -45,6 +46,36 @@ TEXT="first\nsecond"
     assert!(IoTopics::from_yaml(topics.replace("version: 1", "version: true")).is_err());
     assert!(IoTopics::from_yaml(topics.replace("qos: 1", "qos: 2")).is_err());
     assert!(IoTopics::from_yaml(topics.replace("unit.example/", "unit+#/")).is_err());
+}
+
+#[tokio::test]
+async fn state_reports_nested_metrics_and_elapsed_time() {
+    let directory = tempfile::tempdir().unwrap();
+    let env = directory.path().join(".env");
+    fs::write(&env, "PU_TAG_VERSION=v1.6.1\n").unwrap();
+    let started = Instant::now();
+    let client = PepeunitClient::builder(env, directory.path().join("log.ndjson"))
+        .build()
+        .unwrap();
+
+    let before = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
+    let state = serde_json::to_value(client.get_system_state().await.unwrap()).unwrap();
+    let after = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
+    assert_eq!(state["pu_tag_version"], "v1.6.1");
+    assert!(u128::from(state["time"]["uptime"].as_u64().unwrap()) <= started.elapsed().as_millis());
+    let datetime = state["time"]["current_datetime"].as_u64().unwrap();
+    assert!((before..=after).contains(&datetime));
+    assert!(state.as_object().unwrap().keys().all(|key| {
+        matches!(
+            key.as_str(),
+            "pu_tag_version" | "time" | "memory" | "network" | "cpu"
+        )
+    }));
+
+    let minimal = json!({"pu_tag_version": "v1.6.1"});
+    let decoded: SystemState = serde_json::from_value(minimal.clone()).unwrap();
+    assert_eq!(serde_json::to_value(decoded).unwrap(), minimal);
+    assert!(serde_json::from_value::<SystemState>(json!({"time": {"uptime": 0}})).is_err());
 }
 
 #[test]

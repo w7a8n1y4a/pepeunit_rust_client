@@ -21,7 +21,7 @@ reqwest = { version = "0.13", default-features = false, features = ["native-tls"
 rumqttc = { package = "rumqttc-v4-next", version = "0.34", default-features = false, features = ["use-native-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["arbitrary_precision"] }
-sysinfo = { version = "0.37", default-features = false, features = ["system"] }
+sysinfo = { version = "0.37", default-features = false, features = ["disk", "network", "system"] }
 tar = "0.4"
 tempfile = "3"
 thiserror = "2"
