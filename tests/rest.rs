@@ -78,7 +78,7 @@ async fn run_requests() {
             ),
             "application/json",
             format!(
-                r#"{{"count":1,"units":[{{"uuid":"{UNIT}","name":"Device","target_tag":"target"}}]}}"#
+                r#"{{"count":1,"units":[{{"uuid":"{UNIT}","name":"Device","unit_ios":[],"selected_tag_name":"target"}}]}}"#
             ),
             "",
         ),
@@ -130,11 +130,7 @@ async fn run_requests() {
 
     let directory = tempfile::tempdir().unwrap();
     let env_path = directory.path().join(".env");
-    std::fs::write(
-        &env_path,
-        format!("{env}PU_APP_PREFIX=/old-app\nPU_API_ACTUAL_PREFIX=/old-api\n"),
-    )
-    .unwrap();
+    std::fs::write(&env_path, env).unwrap();
     let client = PepeunitClient::builder(&env_path, directory.path().join("log.ndjson"))
         .enable_rest()
         .console_log(false)
@@ -181,7 +177,7 @@ async fn run_requests() {
         .await
         .unwrap();
     assert_eq!(units.units[0].name, "Device");
-    assert_eq!(units.units[0].attributes["target_tag"], "target");
+    assert_eq!(units.units[0].attributes["selected_tag_name"], "target");
     assert_eq!(client.get_units_by_ios(&[], page).await.unwrap().count, 0);
     server.await.unwrap();
 }
