@@ -121,6 +121,7 @@ async fn firmware_reload_uses_the_server_environment_after_validating_the_releas
     let env = directory.path().join("device.env");
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let domain = listener.local_addr().unwrap();
+    let unit = "12345678-9abc-4def-8123-456789abcdef";
     let token = "header.eyJ1dWlkIjoiMTIzNDU2NzgtOWFiYy00ZGVmLTgxMjMtNDU2Nzg5YWJjZGVmIn0.signature";
     let base = format!("PU_DOMAIN={domain}\nPU_HTTP_TYPE=http\nPU_AUTH_TOKEN={token}\n");
     fs::write(&env, format!("{base}PU_TAG_VERSION=old\n")).unwrap();
@@ -128,13 +129,16 @@ async fn firmware_reload_uses_the_server_environment_after_validating_the_releas
         for (endpoint, body) in [
             ("env", format!("{base}PU_TAG_VERSION=new\nINTERVAL=17\n")),
             ("env", format!("{base}PU_TAG_VERSION=new\nINTERVAL=17\n")),
-            ("io_topics", "version: 1\ninput: {}\noutput: {}\n".into()),
+            ("topics", "version: 1\ninput: {}\noutput: {}\n".into()),
         ] {
             let (socket, _) = listener.accept().await.unwrap();
             let mut socket = BufReader::new(socket);
             let mut line = String::new();
             socket.read_line(&mut line).await.unwrap();
-            assert!(line.starts_with(&format!("GET /pepeunit/api/v1/units/{endpoint}/")));
+            assert_eq!(
+                line.trim_end(),
+                format!("GET /api/v1/units/{unit}/{endpoint} HTTP/1.1")
+            );
             loop {
                 line.clear();
                 assert!(socket.read_line(&mut line).await.unwrap() > 0);

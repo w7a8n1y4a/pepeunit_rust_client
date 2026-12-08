@@ -134,16 +134,17 @@ impl PepeunitRestClient {
         Ok(response)
     }
 
-    fn get_unit(
+    fn unit_request(
         &self,
         settings: &Settings,
+        method: Method,
         endpoint: &str,
         accept: &'static str,
     ) -> Result<RequestBuilder> {
         self.request(
             settings,
-            Method::GET,
-            &format!("/units/{endpoint}/{}", settings.unit_uuid()?),
+            method,
+            &format!("/units/{}/{endpoint}", settings.unit_uuid()?),
             accept,
         )
     }
@@ -219,7 +220,7 @@ impl RestTransport for PepeunitRestClient {
     }
 
     async fn download_env(&self, settings: &Settings, path: &Path) -> Result<()> {
-        let content = Self::send(self.get_unit(settings, "env", "text/plain")?)
+        let content = Self::send(self.unit_request(settings, Method::GET, "env", "text/plain")?)
             .await?
             .bytes()
             .await?;
@@ -229,10 +230,11 @@ impl RestTransport for PepeunitRestClient {
     }
 
     async fn get_io_topics(&self, settings: &Settings) -> Result<IoTopics> {
-        let content = Self::send(self.get_unit(settings, "io_topics", "application/yaml")?)
-            .await?
-            .bytes()
-            .await?;
+        let content =
+            Self::send(self.unit_request(settings, Method::GET, "topics", "application/yaml")?)
+                .await?
+                .bytes()
+                .await?;
         IoTopics::from_yaml(content)
     }
 
@@ -243,12 +245,7 @@ impl RestTransport for PepeunitRestClient {
         }
 
         let request = self
-            .request(
-                settings,
-                Method::POST,
-                &format!("/units/set_state_storage/{}", settings.unit_uuid()?),
-                "application/json",
-            )?
+            .unit_request(settings, Method::PUT, "storage", "application/json")?
             .json(&UnitStorage { state });
         Self::send(request).await?;
         Ok(())
@@ -256,7 +253,7 @@ impl RestTransport for PepeunitRestClient {
 
     async fn get_state_storage(&self, settings: &Settings) -> Result<String> {
         Ok(
-            Self::send(self.get_unit(settings, "get_state_storage", "application/json")?)
+            Self::send(self.unit_request(settings, Method::GET, "storage", "application/json")?)
                 .await?
                 .json()
                 .await?,
@@ -271,7 +268,7 @@ impl RestTransport for PepeunitRestClient {
     ) -> Result<UnitIoPage> {
         let output_uuid = IoTopic::uuid_from_topic(topic)?;
         let request = self
-            .request(settings, Method::GET, "/unit_ios", "application/json")?
+            .request(settings, Method::GET, "/unit-io", "application/json")?
             .query(&[
                 ("order_by_create_date", "desc"),
                 ("output_uuid", &output_uuid.to_string()),

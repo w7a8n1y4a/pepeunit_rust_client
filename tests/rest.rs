@@ -27,43 +27,44 @@ async fn run_requests() {
     let env = format!(
         "PU_DOMAIN={domain}\nPU_HTTP_TYPE=http\nPU_AUTH_TOKEN={TOKEN}\nPU_TAG_VERSION=installed\nINTERVAL=1\n",
     );
+    let asset_path = format!(
+        "/api/v1/units/{UNIT}/firmware/asset?repository_tag_uuid={OUTPUT}&asset_name=linux.zip"
+    );
     let requests = [
         (
-            format!("GET /pepeunit/api/v1/units/env/{UNIT}"),
+            format!("GET /api/v1/units/{UNIT}/env"),
             "text/plain",
             env.replace("installed", "target")
                 .replace("INTERVAL=1", "INTERVAL=37"),
             "",
         ),
         (
-            format!("GET /pepeunit/api/v1/units/io_topics/{UNIT}"),
+            format!("GET /api/v1/units/{UNIT}/topics"),
             "application/yaml",
             format!("version: 1\ninput: {{}}\noutput:\n  state:\n    topic: domain/{OUTPUT}\n"),
             "",
         ),
         (
-            format!(
-                "GET /pepeunit/api/v1/units/firmware/asset/{UNIT}?repository_tag_uuid={OUTPUT}&asset_name=linux.zip"
-            ),
+            format!("GET {asset_path}"),
             "application/octet-stream",
             "firmware".into(),
             "",
         ),
         (
-            format!("POST /pepeunit/api/v1/units/set_state_storage/{UNIT}"),
+            format!("PUT /api/v1/units/{UNIT}/storage"),
             "application/json",
             "".into(),
             r#"{"state":"ready"}"#,
         ),
         (
-            format!("GET /pepeunit/api/v1/units/get_state_storage/{UNIT}"),
+            format!("GET /api/v1/units/{UNIT}/storage"),
             "application/json",
             r#""ready""#.into(),
             "",
         ),
         (
             format!(
-                "GET /pepeunit/api/v1/unit_ios?order_by_create_date=desc&output_uuid={OUTPUT}&limit=10&offset=2"
+                "GET /api/v1/unit-io?order_by_create_date=desc&output_uuid={OUTPUT}&limit=10&offset=2"
             ),
             "application/json",
             format!(
@@ -73,7 +74,7 @@ async fn run_requests() {
         ),
         (
             format!(
-                "GET /pepeunit/api/v1/units?is_include_output_unit_ios=true&order_by_unit_name=asc&order_by_create_date=desc&order_by_last_update=desc&limit=10&offset=2&unit_io_uuids={INPUT}&unit_io_uuids={OUTPUT}"
+                "GET /api/v1/units?is_include_output_unit_ios=true&order_by_unit_name=asc&order_by_create_date=desc&order_by_last_update=desc&limit=10&offset=2&unit_io_uuids={INPUT}&unit_io_uuids={OUTPUT}"
             ),
             "application/json",
             format!(
@@ -106,14 +107,19 @@ async fn run_requests() {
 
             assert!(headers.contains(&format!("accept: {accept}")));
             if !expected_body.is_empty() {
+                assert!(headers.contains(&"content-type: application/json".to_owned()));
                 let mut payload = vec![0; expected_body.len()];
                 reader.read_exact(&mut payload).await.unwrap();
                 assert_eq!(payload, expected_body.as_bytes());
             }
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: {accept}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
-                body.len(),
-            );
+            let response = if request.starts_with("PUT ") {
+                "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".to_owned()
+            } else {
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {accept}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len(),
+                )
+            };
             reader
                 .into_inner()
                 .write_all(response.as_bytes())
@@ -124,7 +130,11 @@ async fn run_requests() {
 
     let directory = tempfile::tempdir().unwrap();
     let env_path = directory.path().join(".env");
-    std::fs::write(&env_path, env).unwrap();
+    std::fs::write(
+        &env_path,
+        format!("{env}PU_APP_PREFIX=/old-app\nPU_API_ACTUAL_PREFIX=/old-api\n"),
+    )
+    .unwrap();
     let client = PepeunitClient::builder(&env_path, directory.path().join("log.ndjson"))
         .enable_rest()
         .console_log(false)
@@ -147,7 +157,7 @@ async fn run_requests() {
 
     let archive = directory.path().join("firmware.tgz");
     client
-        .download_update(&format!("http://{domain}/pepeunit/api/v1/units/firmware/asset/{UNIT}?repository_tag_uuid={OUTPUT}&asset_name=linux.zip"), &archive)
+        .download_update(&format!("http://{domain}{asset_path}"), &archive)
         .await
         .unwrap();
     assert_eq!(std::fs::read(archive).unwrap(), b"firmware");

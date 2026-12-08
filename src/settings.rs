@@ -16,8 +16,6 @@ use crate::{Error, Result, file_manager};
 pub struct Settings {
     pub pu_domain: String,
     pub pu_http_type: String,
-    pub pu_app_prefix: String,
-    pub pu_api_actual_prefix: String,
     pub pu_mqtt_host: String,
     pub pu_mqtt_port: u16,
     pub pu_mqtt_ping_interval: u16,
@@ -38,8 +36,6 @@ impl Default for Settings {
         Self {
             pu_domain: String::new(),
             pu_http_type: "https".into(),
-            pu_app_prefix: "/pepeunit".into(),
-            pu_api_actual_prefix: "/api/v1".into(),
             pu_mqtt_host: String::new(),
             pu_mqtt_port: 1883,
             pu_mqtt_ping_interval: 20,
@@ -91,10 +87,7 @@ impl Settings {
     }
 
     pub fn base_url(&self) -> String {
-        format!(
-            "{}://{}{}{}",
-            self.pu_http_type, self.pu_domain, self.pu_app_prefix, self.pu_api_actual_prefix
-        )
+        format!("{}://{}/api/v1", self.pu_http_type, self.pu_domain)
     }
 
     pub fn get(&self, name: &str) -> Option<&Value> {

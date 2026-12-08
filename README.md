@@ -18,6 +18,8 @@ Use a Tokio runtime with I/O and time enabled. On Linux, building with native TL
 
 Save the Unit's `.env` from **Control → Unit files**. Build the client, register handlers, and connect before running the periodic cycle.
 
+REST requests use the fixed `/api/v1` path at the instance selected by `PU_HTTP_TYPE` and `PU_DOMAIN`.
+
 ```rust,no_run
 use pepeunit_client::{MqttOptions, PepeunitClient, RestartMode};
 
