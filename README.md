@@ -4,11 +4,11 @@ An asynchronous REST and MQTT client for Pepeunit 1.6.0 Units using contract ver
 
 ## Installation
 
-Add the Git repository as a Cargo dependency. Use a release tag or commit hash to select the source revision.
+Add `pepeunit-client` from crates.io to your project's `Cargo.toml`.
 
 ```toml
 [dependencies]
-pepeunit-client = { git = "https://git.pepemoss.com/pepe/pepeunit/libs/pepeunit_rust_client.git" }
+pepeunit-client = "1.6.0"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
