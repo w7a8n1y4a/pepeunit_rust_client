@@ -11,8 +11,7 @@ use uuid::Uuid;
 const UNIT: &str = "12345678-9abc-4def-8123-456789abcdef";
 const INPUT: &str = "12345678-9abc-4def-8123-456789abcdee";
 const OUTPUT: &str = "12345678-9abc-4def-8123-456789abcded";
-const TOKEN: &str =
-    "header.eyJ1dWlkIjoiMTIzNDU2NzgtOWFiYy00ZGVmLTgxMjMtNDU2Nzg5YWJjZGVmIn0.signature";
+const TOKEN: &str = "header.eyJ0eXBlIjoiVW5pdCIsInV1aWQiOiIxMjM0NTY3OC05YWJjLTRkZWYtODEyMy00NTY3ODlhYmNkZWYifQ.signature";
 
 #[tokio::test]
 async fn rest_uses_the_unit_contract_and_updates_its_settings() {
@@ -42,6 +41,18 @@ async fn run_requests() {
             format!("GET /api/v1/units/{UNIT}/topics"),
             "application/yaml",
             format!("version: 1\ninput: {{}}\noutput:\n  state:\n    topic: domain/{OUTPUT}\n"),
+            "",
+        ),
+        (
+            format!("GET /api/v1/units/{UNIT}/env/max-size"),
+            "application/json",
+            r#"{"max_chars":820}"#.into(),
+            "",
+        ),
+        (
+            format!("GET /api/v1/units/{UNIT}/firmware"),
+            "application/json",
+            format!(r#"{{"uuid":"{OUTPUT}","tag_name":"target"}}"#),
             "",
         ),
         (
@@ -150,6 +161,10 @@ async fn run_requests() {
         client.io_topics().output["state"].topic(),
         format!("domain/{OUTPUT}")
     );
+    assert_eq!(client.get_env_max_size().await.unwrap(), 820);
+    let selected = client.get_selected_firmware().await.unwrap();
+    assert_eq!(selected.uuid.to_string(), OUTPUT);
+    assert_eq!(selected.tag_name, "target");
 
     let archive = directory.path().join("firmware.tgz");
     client

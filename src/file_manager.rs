@@ -180,27 +180,14 @@ pub(crate) fn is_executable(path: &Path) -> Result<bool> {
     }
 }
 
-pub(crate) fn replace_executable(source: &Path, destination: &Path) -> Result<()> {
-    let permissions = fs::metadata(destination)?.permissions();
-    let pending = NamedTempFile::new_in(parent_directory(destination))?;
-    fs::copy(source, pending.path())?;
-    fs::set_permissions(pending.path(), permissions)?;
-    pending.persist(destination).map_err(|error| error.error)?;
-    Ok(())
-}
-
 pub fn copy_directory_contents(
     source: impl AsRef<Path>,
     destination: impl AsRef<Path>,
 ) -> Result<()> {
-    let source = fs::canonicalize(source)?;
-    let destination = destination.as_ref();
-    fs::create_dir_all(destination)?;
-    let destination = fs::canonicalize(destination)?;
-    if destination.starts_with(&source) {
-        return Err(Error::Firmware("Cannot copy a directory into itself"));
-    }
-    copy_contents(&source, &destination, &source, &mut vec![source.clone()])
+    let mut installation = Installation::default();
+    installation.copy_directory(source.as_ref(), destination.as_ref())?;
+    installation.commit();
+    Ok(())
 }
 
 fn copy_contents(
@@ -208,6 +195,7 @@ fn copy_contents(
     destination: &Path,
     root: &Path,
     ancestors: &mut Vec<PathBuf>,
+    installation: &mut Installation,
 ) -> Result<()> {
     for entry in fs::read_dir(source)? {
         let entry = entry?;
@@ -223,14 +211,14 @@ fn copy_contents(
             if ancestors.contains(&source) {
                 return Err(Error::Firmware("Archive contains a directory cycle"));
             }
-            ensure_copy_directory(&target)?;
+            installation.create_directory(&target)?;
             ancestors.push(source.clone());
-            copy_contents(&source, &target, root, ancestors)?;
+            copy_contents(&source, &target, root, ancestors, installation)?;
             ancestors.pop();
         } else if metadata.is_file() {
             let temporary = NamedTempFile::new_in(destination)?;
             fs::copy(source, temporary.path())?;
-            temporary.persist(target).map_err(|error| error.error)?;
+            installation.place(temporary, &target)?;
         } else {
             return Err(Error::Firmware(
                 "Installation requires regular files or directories",
@@ -240,12 +228,96 @@ fn copy_contents(
     Ok(())
 }
 
-fn ensure_copy_directory(path: &Path) -> Result<()> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_dir() => Ok(()),
-        Ok(_) => Err(Error::Firmware("Installation path is not a directory")),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(fs::create_dir(path)?),
-        Err(error) => Err(error.into()),
+#[derive(Default)]
+pub(crate) struct Installation(Vec<InstalledPath>);
+
+enum InstalledPath {
+    File(PathBuf, Option<NamedTempFile>),
+    Directory(PathBuf),
+}
+
+impl Installation {
+    pub(crate) fn replace_executable(&mut self, source: &Path, destination: &Path) -> Result<()> {
+        let permissions = fs::metadata(destination)?.permissions();
+        let pending = NamedTempFile::new_in(parent_directory(destination))?;
+        fs::copy(source, pending.path())?;
+        fs::set_permissions(pending.path(), permissions)?;
+        self.place(pending, destination)
+    }
+
+    pub(crate) fn copy_directory(&mut self, source: &Path, destination: &Path) -> Result<()> {
+        let source = fs::canonicalize(source)?;
+        fs::create_dir_all(destination)?;
+        let destination = fs::canonicalize(destination)?;
+        if destination.starts_with(&source) {
+            return Err(Error::Firmware("Cannot copy a directory into itself"));
+        }
+        copy_contents(
+            &source,
+            &destination,
+            &source,
+            &mut vec![source.clone()],
+            self,
+        )
+    }
+
+    pub(crate) fn write(&mut self, path: &Path, content: &[u8]) -> Result<()> {
+        let parent = parent_directory(path);
+        fs::create_dir_all(parent)?;
+        let mut temporary = NamedTempFile::new_in(parent)?;
+        temporary.write_all(content)?;
+        self.place(temporary, path)
+    }
+
+    fn place(&mut self, pending: NamedTempFile, target: &Path) -> Result<()> {
+        let backup = match fs::symlink_metadata(target) {
+            Ok(metadata) if metadata.is_file() => {
+                let backup = NamedTempFile::new_in(parent_directory(target))?;
+                fs::copy(target, backup.path())?;
+                Some(backup)
+            }
+            Ok(_) => return Err(Error::Firmware("Installation path is not a regular file")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
+        pending.persist(target).map_err(|error| error.error)?;
+        self.0.push(InstalledPath::File(target.to_owned(), backup));
+        Ok(())
+    }
+
+    fn create_directory(&mut self, path: &Path) -> Result<()> {
+        match fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.is_dir() => Ok(()),
+            Ok(_) => Err(Error::Firmware("Installation path is not a directory")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                fs::create_dir(path)?;
+                self.0.push(InstalledPath::Directory(path.to_owned()));
+                Ok(())
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    pub(crate) fn commit(mut self) {
+        self.0.clear();
+    }
+}
+
+impl Drop for Installation {
+    fn drop(&mut self) {
+        for entry in self.0.drain(..).rev() {
+            match entry {
+                InstalledPath::File(path, Some(backup)) => {
+                    let _ = backup.persist(path);
+                }
+                InstalledPath::File(path, None) => {
+                    let _ = fs::remove_file(path);
+                }
+                InstalledPath::Directory(path) => {
+                    let _ = fs::remove_dir(path);
+                }
+            }
+        }
     }
 }
 
@@ -319,4 +391,31 @@ fn trim_ndjson(path: &Path, max_lines: usize) -> Result<()> {
         target.persist(path).map_err(|error| error.error)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Installation, fs};
+
+    #[test]
+    fn a_failed_installation_keeps_previous_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let existing = root.join("working-program");
+        let added = root.join("added-file");
+        let conflict = root.join("directory");
+        fs::write(&existing, b"working").unwrap();
+        fs::create_dir(&conflict).unwrap();
+
+        {
+            let mut installation = Installation::default();
+            installation.write(&existing, b"replacement").unwrap();
+            installation.write(&added, b"new").unwrap();
+            assert!(installation.write(&conflict, b"invalid").is_err());
+        }
+
+        assert_eq!(fs::read(&existing).unwrap(), b"working");
+        assert!(!added.exists());
+        assert!(conflict.is_dir());
+    }
 }

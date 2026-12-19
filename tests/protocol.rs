@@ -37,6 +37,8 @@ TEXT="first\nsecond"
     assert_eq!(settings.get("TEXT"), Some(&json!("first\nsecond")));
     assert!(Settings::from_env("VALUE=1\nVALUE=2").is_err());
     assert!(Settings::from_env("VALUE='true'").is_err());
+    assert!(Settings::from_env("PU_STATE_SEND_INTERVAL=0").is_err());
+    assert!(Settings::from_env("PU_HTTP_TYPE=ftp").is_err());
 
     let topics = "version: 1\ninput:\n  update:\n    topic: unit.example/12345678-9abc-4def-8123-456789abcdef\n    qos: 1\noutput: {}\n";
     let decoded = IoTopics::from_yaml(topics).unwrap();
@@ -94,10 +96,9 @@ fn aes_gcm_accepts_the_wire_format_and_all_supported_key_sizes() {
 #[tokio::test]
 async fn logger_filters_and_keeps_the_latest_entries() {
     let directory = tempfile::tempdir().unwrap();
-    let settings = SettingsHandle::new(
-        Settings::from_env("PU_MIN_LOG_LEVEL=Info\nPU_MAX_LOG_LENGTH=2\n").unwrap(),
-    );
-    let logger = Logger::new(directory.path().join("log.ndjson"), settings, false);
+    let settings = SettingsHandle::new(Settings::from_env("PU_MAX_LOG_LENGTH=2\n").unwrap());
+    assert_eq!(settings.current().pu_min_log_level, "Info");
+    let logger = Logger::new(directory.path().join("log.ndjson"), settings.clone(), false);
     logger.debug("ignored").await.unwrap();
     logger.info("first").await.unwrap();
     logger.warning("second").await.unwrap();
@@ -105,8 +106,16 @@ async fn logger_filters_and_keeps_the_latest_entries() {
     let entries = logger.get_full_log().await.unwrap();
     assert_eq!(entries.len(), 2);
     assert_eq!(entries[0].level, LogLevel::Warning);
-    assert_eq!(entries[1].text, "third");
+    assert_eq!(entries[1].text, "unit: third");
+    let long = "x".repeat(4089);
+    logger.info(long.clone() + "🐸").await.unwrap();
+    assert_eq!(
+        logger.get_full_log().await.unwrap()[1].text,
+        format!("unit: {long}")
+    );
     logger.reset_log().await.unwrap();
+    settings.replace(Settings::from_env("PU_MAX_LOG_LENGTH=0").unwrap());
+    logger.info("discarded").await.unwrap();
     assert_eq!(logger.iter_log().unwrap().count(), 0);
 }
 
@@ -122,7 +131,7 @@ async fn firmware_reload_uses_the_server_environment_after_validating_the_releas
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let domain = listener.local_addr().unwrap();
     let unit = "12345678-9abc-4def-8123-456789abcdef";
-    let token = "header.eyJ1dWlkIjoiMTIzNDU2NzgtOWFiYy00ZGVmLTgxMjMtNDU2Nzg5YWJjZGVmIn0.signature";
+    let token = "header.eyJ0eXBlIjoiVW5pdCIsInV1aWQiOiIxMjM0NTY3OC05YWJjLTRkZWYtODEyMy00NTY3ODlhYmNkZWYifQ.signature";
     let base = format!("PU_DOMAIN={domain}\nPU_HTTP_TYPE=http\nPU_AUTH_TOKEN={token}\n");
     fs::write(&env, format!("{base}PU_TAG_VERSION=old\n")).unwrap();
     let server = tokio::spawn(async move {

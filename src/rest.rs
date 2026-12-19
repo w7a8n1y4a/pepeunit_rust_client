@@ -58,6 +58,12 @@ pub struct Unit {
     pub attributes: Map<String, Value>,
 }
 
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+pub struct SelectedFirmware {
+    pub uuid: Uuid,
+    pub tag_name: String,
+}
+
 #[async_trait]
 pub trait RestTransport: Send + Sync {
     async fn download_update(
@@ -70,6 +76,14 @@ pub trait RestTransport: Send + Sync {
     async fn download_env(&self, settings: &Settings, path: &Path) -> Result<()>;
 
     async fn get_io_topics(&self, settings: &Settings) -> Result<IoTopics>;
+
+    async fn get_env_max_size(&self, _settings: &Settings) -> Result<usize> {
+        Err(Error::RestUnsupported("the environment size endpoint"))
+    }
+
+    async fn get_selected_firmware(&self, _settings: &Settings) -> Result<SelectedFirmware> {
+        Err(Error::RestUnsupported("the selected firmware endpoint"))
+    }
 
     async fn set_state_storage(&self, settings: &Settings, state: &str) -> Result<()>;
 
@@ -96,6 +110,9 @@ pub struct PepeunitRestClient {
 }
 
 impl PepeunitRestClient {
+    const DEVICE_FILE_BYTES: usize = 4 * 1024 * 1024;
+    const ERROR_BYTES: usize = 16 * 1024;
+
     pub fn new() -> Result<Self> {
         let http = Client::builder()
             .connect_timeout(Duration::from_secs(5))
@@ -105,6 +122,7 @@ impl PepeunitRestClient {
         Ok(Self::with_http_client(http))
     }
 
+    /// The supplied client must disable automatic redirects for authenticated requests.
     pub fn with_http_client(http: Client) -> Self {
         Self { http }
     }
@@ -127,11 +145,33 @@ impl PepeunitRestClient {
     }
 
     async fn send(request: RequestBuilder) -> Result<Response> {
-        let response = request.send().await?.error_for_status()?;
-        if !response.status().is_success() {
-            return Err(Error::HttpStatus(response.status()));
+        let response = request.send().await?;
+        Self::require_success(response).await
+    }
+
+    async fn require_success(response: Response) -> Result<Response> {
+        let status = response.status();
+        if status.is_success() {
+            return Ok(response);
         }
-        Ok(response)
+        #[derive(Deserialize)]
+        struct ApiFailure {
+            error_code: Option<u32>,
+            detail: Value,
+        }
+        if let Ok(content) = read_limited(response, Self::ERROR_BYTES).await
+            && let Ok(error) = serde_json::from_slice::<ApiFailure>(&content)
+        {
+            return Err(Error::HttpApi {
+                status,
+                error_code: error.error_code,
+                detail: match error.detail {
+                    Value::String(value) => value,
+                    value => value.to_string(),
+                },
+            });
+        }
+        Err(Error::HttpStatus(status))
     }
 
     fn unit_request(
@@ -169,17 +209,19 @@ impl RestTransport for PepeunitRestClient {
         }
         let api = Url::parse(&settings.base_url())
             .map_err(|_| Error::Firmware("Instance REST URL is invalid"))?;
-        let same_origin = api.origin() == url.origin();
-        let request = self
-            .http
-            .get(url)
-            .header(ACCEPT, "application/octet-stream");
-        let request = if same_origin {
-            request.bearer_auth(&settings.pu_auth_token)
-        } else {
-            request
+        let mut authenticated = api.origin() == url.origin();
+        let request = |url, authenticated| {
+            let request = self
+                .http
+                .get(url)
+                .header(ACCEPT, "application/octet-stream");
+            if authenticated {
+                request.bearer_auth(&settings.pu_auth_token)
+            } else {
+                request
+            }
         };
-        let mut response = request.send().await?;
+        let mut response = request(url, authenticated).send().await?;
         for _ in 0..10 {
             if !response.status().is_redirection() {
                 break;
@@ -194,17 +236,16 @@ impl RestTransport for PepeunitRestClient {
                 .join(location)
                 .map_err(|_| Error::Firmware("Firmware redirect URL is invalid"))?;
             if !matches!(url.scheme(), "http" | "https")
+                || url.host().is_none()
                 || !url.username().is_empty()
                 || url.password().is_some()
             {
                 return Err(Error::Firmware("Firmware redirect URL is invalid"));
             }
-            response = self.http.get(url).send().await?;
+            authenticated &= url.origin() == api.origin();
+            response = request(url, authenticated).send().await?;
         }
-        let mut response = response.error_for_status()?;
-        if !response.status().is_success() {
-            return Err(Error::HttpStatus(response.status()));
-        }
+        let mut response = Self::require_success(response).await?;
         let parent = file_manager::parent_directory(path);
         tokio::fs::create_dir_all(parent).await?;
         let temporary = tempfile::NamedTempFile::new_in(parent)?;
@@ -220,22 +261,36 @@ impl RestTransport for PepeunitRestClient {
     }
 
     async fn download_env(&self, settings: &Settings, path: &Path) -> Result<()> {
-        let content = Self::send(self.unit_request(settings, Method::GET, "env", "text/plain")?)
-            .await?
-            .bytes()
-            .await?;
+        let response =
+            Self::send(self.unit_request(settings, Method::GET, "env", "text/plain")?).await?;
+        let content = read_limited(response, Self::DEVICE_FILE_BYTES).await?;
         file_manager::parse_env(std::str::from_utf8(&content)?)?;
         let path = path.to_owned();
         tokio::task::spawn_blocking(move || file_manager::write_atomic(&path, &content)).await?
     }
 
     async fn get_io_topics(&self, settings: &Settings) -> Result<IoTopics> {
-        let content =
+        let response =
             Self::send(self.unit_request(settings, Method::GET, "topics", "application/yaml")?)
-                .await?
-                .bytes()
                 .await?;
+        let content = read_limited(response, Self::DEVICE_FILE_BYTES).await?;
         IoTopics::from_yaml(content)
+    }
+
+    async fn get_env_max_size(&self, settings: &Settings) -> Result<usize> {
+        #[derive(Deserialize)]
+        struct EnvSize {
+            max_chars: usize,
+        }
+        let request =
+            self.unit_request(settings, Method::GET, "env/max-size", "application/json")?;
+        let result: EnvSize = Self::send(request).await?.json().await?;
+        Ok(result.max_chars)
+    }
+
+    async fn get_selected_firmware(&self, settings: &Settings) -> Result<SelectedFirmware> {
+        let request = self.unit_request(settings, Method::GET, "firmware", "application/json")?;
+        Ok(Self::send(request).await?.json().await?)
     }
 
     async fn set_state_storage(&self, settings: &Settings, state: &str) -> Result<()> {
@@ -302,4 +357,21 @@ impl RestTransport for PepeunitRestClient {
             .query(&uuids);
         Ok(Self::send(request).await?.json().await?)
     }
+}
+
+async fn read_limited(mut response: Response, limit: usize) -> Result<Vec<u8>> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > limit as u64)
+    {
+        return Err(Error::HttpBodyLimit(limit));
+    }
+    let mut content = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if chunk.len() > limit - content.len() {
+            return Err(Error::HttpBodyLimit(limit));
+        }
+        content.extend_from_slice(&chunk);
+    }
+    Ok(content)
 }

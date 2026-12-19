@@ -15,6 +15,14 @@ pub enum Error {
     Http(#[source] reqwest::Error),
     #[error("Unexpected HTTP status: {0}")]
     HttpStatus(reqwest::StatusCode),
+    #[error("HTTP API {status} ({error_code:?}): {detail}")]
+    HttpApi {
+        status: reqwest::StatusCode,
+        error_code: Option<u32>,
+        detail: String,
+    },
+    #[error("HTTP response exceeds the configured file limit of {0} bytes")]
+    HttpBodyLimit(usize),
     #[error("Invalid environment on line {line}: {reason}")]
     Environment { line: usize, reason: &'static str },
     #[error("Invalid device settings")]
@@ -23,6 +31,8 @@ pub enum Error {
     UnitToken,
     #[error("REST client is disabled")]
     RestDisabled,
+    #[error("The configured REST transport does not implement {0}")]
+    RestUnsupported(&'static str),
     #[error("MQTT client is disabled")]
     MqttDisabled,
     #[error("MQTT client is disconnected")]

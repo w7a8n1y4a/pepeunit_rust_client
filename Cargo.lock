@@ -879,6 +879,7 @@ dependencies = [
  "openssl",
  "reqwest",
  "rumqttc-v4-next",
+ "rustix",
  "serde",
  "serde_json",
  "sysinfo",

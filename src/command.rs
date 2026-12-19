@@ -20,6 +20,16 @@ impl BaseInputTopic {
         }
     }
 
+    pub(crate) const fn command_name(self) -> &'static str {
+        match self {
+            Self::Update => "Update",
+            Self::EnvUpdate => "EnvUpdate",
+            Self::IoTopicsUpdate => "IOTopicsUpdate",
+            Self::LogSync => "LogSync",
+            Self::Reset => "Reset",
+        }
+    }
+
     pub fn from_name(name: &str) -> Option<Self> {
         [
             Self::Update,

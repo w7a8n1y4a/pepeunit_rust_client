@@ -12,15 +12,16 @@ use arc_swap::ArcSwap;
 use bytes::Bytes;
 use tokio::{
     sync::{Mutex, watch},
-    time::{Instant, MissedTickBehavior, interval},
+    time::{Instant, MissedTickBehavior, interval, sleep},
 };
 use uuid::Uuid;
 
 use crate::{
     BaseInputTopic, BaseOutputTopic, Error, IoTopics, LogLevel, Logger, MqttInputHandler,
-    MqttMessage, MqttOptions, MqttTransport, PageRequest, PepeunitMqttClient, PepeunitRestClient,
-    RestTransport, Result, Settings, SettingsHandle, SystemState, UnitIoPage, UnitPage,
-    UpdateCommand, command::BackendCommand, file_manager, logger::LogPublisher,
+    MqttMessage, MqttOptions, MqttTopicRecovery, MqttTransport, PageRequest, PepeunitMqttClient,
+    PepeunitRestClient, RestTransport, Result, SelectedFirmware, Settings, SettingsHandle,
+    SystemState, UnitIoPage, UnitPage, UpdateCommand, command::BackendCommand, file_manager,
+    logger::LogPublisher,
 };
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -103,12 +104,14 @@ impl ClientBuilder {
                     log_path,
                     settings.clone(),
                     self.console_log,
+                    started_at,
                     publish,
                 ),
                 settings,
                 topics: ArcSwap::from_pointee(IoTopics::default()),
                 handlers: RwLock::new(Handlers::default()),
                 env_write: Arc::new(Mutex::new(())),
+                firmware_update: Mutex::new(None),
                 topics_refresh: Mutex::new(()),
                 main_cycle: Mutex::new(()),
                 stop: watch::Sender::new(()),
@@ -134,6 +137,7 @@ struct Inner {
     mqtt: Option<Arc<dyn MqttTransport>>,
     handlers: RwLock<Handlers>,
     env_write: Arc<Mutex<()>>,
+    firmware_update: Mutex<Option<UpdateCommand>>,
     topics_refresh: Mutex<()>,
     main_cycle: Mutex<()>,
     stop: watch::Sender<()>,
@@ -146,12 +150,14 @@ type HandlerFuture = Pin<Box<dyn Future<Output = Result<()>> + Send>>;
 type InputHandler = Arc<dyn Fn(PepeunitClient, MqttMessage) -> HandlerFuture + Send + Sync>;
 type OutputHandler = Arc<dyn Fn(PepeunitClient) -> HandlerFuture + Send + Sync>;
 type UpdateHandler = Arc<dyn Fn(PepeunitClient, UpdateCommand) -> HandlerFuture + Send + Sync>;
+type SettingsHandler = Arc<dyn Fn(PepeunitClient, Arc<Settings>) -> HandlerFuture + Send + Sync>;
 
 #[derive(Default)]
 struct Handlers {
     input: Option<InputHandler>,
     output: Option<OutputHandler>,
     update: Option<UpdateHandler>,
+    settings: Option<SettingsHandler>,
 }
 
 impl PepeunitClient {
@@ -173,21 +179,16 @@ impl PepeunitClient {
     }
 
     pub async fn reload_settings(&self) -> Result<()> {
-        let guard = self.0.env_write.clone().lock_owned().await;
-        let client = self.clone();
-        tokio::task::spawn_blocking(move || {
-            let _guard = guard;
-            let values = match file_manager::read_env(&client.0.env_path) {
-                Ok(values) => values,
-                Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
-                    return Ok(());
-                }
-                Err(error) => return Err(error),
-            };
-            client.0.settings.replace(Settings::from_values(values)?);
-            Ok(())
-        })
-        .await?
+        let guard = self.0.env_write.lock().await;
+        let source = match tokio::fs::read_to_string(&self.0.env_path).await {
+            Ok(source) => source,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        self.apply_settings(Settings::from_env(&source)?, None)
+            .await?;
+        drop(guard);
+        self.notify_settings_update().await
     }
 
     pub fn io_topics(&self) -> Arc<IoTopics> {
@@ -214,8 +215,30 @@ impl PepeunitClient {
                 }
             })
         });
-        mqtt.connect(self.0.settings.clone(), self.0.logger.clone(), handler)
-            .await
+        let client = Arc::downgrade(&self.0);
+        let topic_owner = client.clone();
+        let recovery = MqttTopicRecovery {
+            fetch: Arc::new(move |settings| {
+                let client = client.clone();
+                Box::pin(async move {
+                    let client = PepeunitClient(client.upgrade().ok_or(Error::MqttDisconnected)?);
+                    client.rest()?.get_io_topics(&settings).await
+                })
+            }),
+            apply: Arc::new(move |topics| {
+                if let Some(client) = topic_owner.upgrade() {
+                    client.topics.store(Arc::new(topics));
+                    *client.last_state.lock().expect("State lock poisoned") = None;
+                }
+            }),
+        };
+        mqtt.connect_with_recovery(
+            self.0.settings.clone(),
+            self.0.logger.clone(),
+            handler,
+            recovery,
+        )
+        .await
     }
 
     pub async fn disconnect(&self) -> Result<()> {
@@ -264,25 +287,58 @@ impl PepeunitClient {
         }));
     }
 
+    pub fn set_settings_update_handler<F, Fut>(&self, handler: F)
+    where
+        F: Fn(PepeunitClient, Arc<Settings>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<()>> + Send + 'static,
+    {
+        self.0
+            .handlers
+            .write()
+            .expect("Handlers lock poisoned")
+            .settings = Some(Arc::new(move |client, settings| {
+            Box::pin(handler(client, settings))
+        }));
+    }
+
     pub async fn download_env(&self, path: impl AsRef<Path>) -> Result<()> {
         let path = path.as_ref();
         let rest = self.rest()?;
         if same_path(path, &self.0.env_path).await? {
-            let guard = self.0.env_write.clone().lock_owned().await;
+            let guard = self.0.env_write.lock().await;
             let directory = tempfile::tempdir()?;
             let downloaded = directory.path().join(".env");
             rest.download_env(&self.settings(), &downloaded).await?;
-            let client = self.clone();
-            tokio::task::spawn_blocking(move || {
-                let _guard = guard;
-                let _directory = directory;
-                client.apply_env_update(&downloaded)
-            })
-            .await??;
+            let mut content = tokio::fs::read_to_string(downloaded).await?;
+            let mut values = file_manager::parse_env(&content)?;
+            let current = self.settings();
+            let version = &current.pu_tag_version;
+            if values
+                .get("PU_TAG_VERSION")
+                .and_then(serde_json::Value::as_str)
+                != Some(version)
+            {
+                let installed = format!("PU_TAG_VERSION={}\n", serde_json::to_string(version)?);
+                let remaining: Vec<_> = content
+                    .split('\n')
+                    .filter(|line| !line.starts_with("PU_TAG_VERSION="))
+                    .collect();
+                content = installed + &remaining.join("\n");
+                values.insert(
+                    "PU_TAG_VERSION".into(),
+                    serde_json::Value::String(version.clone()),
+                );
+            }
+            let next = Settings::from_values(values)?;
+            if current.unit_uuid()? != next.unit_uuid()? {
+                return Err(Error::UnitToken);
+            }
+            self.apply_settings(next, Some(content)).await?;
+            drop(guard);
+            self.notify_settings_update().await?;
         } else {
             rest.download_env(&self.settings(), path).await?;
         }
-        let _ = self.logger().info("Updated environment settings").await;
         Ok(())
     }
 
@@ -300,6 +356,14 @@ impl PepeunitClient {
         self.rest()?
             .download_update(&self.settings(), asset_url, path.as_ref())
             .await
+    }
+
+    pub async fn get_env_max_size(&self) -> Result<usize> {
+        self.rest()?.get_env_max_size(&self.settings()).await
+    }
+
+    pub async fn get_selected_firmware(&self) -> Result<SelectedFirmware> {
+        self.rest()?.get_selected_firmware(&self.settings()).await
     }
 
     pub async fn set_state_storage(&self, state: &str) -> Result<()> {
@@ -342,29 +406,36 @@ impl PepeunitClient {
         self.rest()?
             .download_env(&self.settings(), &environment)
             .await?;
-        let client = self.clone();
+        let env_path = self.0.env_path.clone();
         let tag_name = tag_name.to_owned();
-        tokio::task::spawn_blocking(move || {
-            let _guard = guard;
+        let ((installed, native_binary), guard) = tokio::task::spawn_blocking(move || {
             let _staging = staging;
             let installed = install_firmware(
                 &asset_path,
                 &environment,
-                &client.0.env_path,
+                &env_path,
                 &tag_name,
                 &destination_executable,
             )?;
-            if client.0.restart_mode == RestartMode::EnvTopicsOnly {
-                client.0.settings.replace(installed);
-                *client.0.last_state.lock().expect("State lock poisoned") = None;
-            }
-            Ok::<_, Error>(())
+            Ok::<_, Error>((installed, guard))
         })
         .await??;
         match self.0.restart_mode {
-            RestartMode::Exec => self.restart_from(&executable).await?,
-            RestartMode::EnvTopicsOnly => self.refresh_io_topics().await?,
-            RestartMode::NoRestart => {}
+            RestartMode::Exec => {
+                drop(guard);
+                self.restart_from(&executable).await?;
+            }
+            RestartMode::EnvTopicsOnly if !native_binary => {
+                self.0.settings.replace(installed.clone());
+                if let Some(mqtt) = &self.0.mqtt {
+                    mqtt.wait_for_settings(&installed).await?;
+                }
+                self.refresh_io_topics().await?;
+                *self.0.last_state.lock().expect("State lock poisoned") = None;
+                drop(guard);
+                self.notify_settings_update().await?;
+            }
+            RestartMode::EnvTopicsOnly | RestartMode::NoRestart => {}
         }
         Ok(())
     }
@@ -390,6 +461,9 @@ impl PepeunitClient {
             return Ok(false);
         }
         let state = self.get_system_state().await?;
+        if state.pu_tag_version.is_empty() {
+            return Err(Error::Firmware("The installed tag is missing"));
+        }
         self.publish_to_topics(BaseOutputTopic::State.as_str(), serde_json::to_vec(&state)?)
             .await
     }
@@ -403,6 +477,7 @@ impl PepeunitClient {
         let mut stop = self.0.stop.subscribe();
         let mut ticks = interval(self.0.cycle_interval);
         ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let _ = self.logger().info("Unit cycle started").await;
         let result = loop {
             tokio::select! {
                 biased;
@@ -420,11 +495,8 @@ impl PepeunitClient {
             Ok(()) => {
                 let _ = self.logger().info("Main cycle stopped").await;
             }
-            Err(error) => {
-                let _ = self
-                    .logger()
-                    .error(format!("Error in main cycle: {error}"))
-                    .await;
+            Err(_) => {
+                let _ = self.logger().error("Unit cycle failed").await;
             }
         }
         result
@@ -444,41 +516,57 @@ impl PepeunitClient {
             return;
         }
         let settings = self.settings();
-        let due = self
-            .0
-            .last_state
-            .lock()
-            .expect("State lock poisoned")
-            .is_none_or(|last| {
-                last.elapsed() >= Duration::from_secs(settings.pu_state_send_interval)
-            });
-        if due {
-            match self.publish_state().await {
-                Ok(true) if Arc::ptr_eq(&settings, &self.settings()) => {
-                    *self.0.last_state.lock().expect("State lock poisoned") = Some(Instant::now());
-                }
-                Ok(_) => {}
-                Err(error) => {
-                    let _ = self
-                        .logger()
-                        .log(LogLevel::Error, error.to_string(), true)
-                        .await;
-                }
+        {
+            let mut previous = self.0.last_state.lock().expect("State lock poisoned");
+            if previous.is_some_and(|last| {
+                last.elapsed() < Duration::from_secs(settings.pu_state_send_interval)
+            }) {
+                return;
             }
+            *previous = Some(Instant::now());
+        }
+        if let Err(error) = self.publish_state().await
+            && !matches!(error, Error::MqttDisconnected)
+        {
+            let _ = self
+                .logger()
+                .log_component(LogLevel::Error, "state", "State report failed", true)
+                .await;
         }
     }
 
     async fn dispatch_mqtt_input(&self, message: MqttMessage) {
-        let topic = self
-            .io_topics()
-            .input_name(&message.topic)
-            .and_then(BaseInputTopic::from_name);
-        if let Some(topic) = topic
-            && let Err(error) = self.handle_command(topic, &message.payload).await
-        {
-            let _ = self
-                .logger()
-                .error(format!("Error in standard MQTT input handler: {error}"))
+        let topics = self.io_topics();
+        let input = topics.input_name(&message.topic);
+        let logger = self.logger();
+        if logger.enabled(LogLevel::Debug) {
+            let name = input.unwrap_or("unmapped");
+            let size = message.payload.len();
+            let _ = logger
+                .log_component(
+                    LogLevel::Debug,
+                    "mqtt",
+                    format!("Received {name} ({size} bytes)"),
+                    false,
+                )
+                .await;
+        }
+        if let Some(topic) = input.and_then(BaseInputTopic::from_name) {
+            let command = topic.command_name();
+            let _ = logger
+                .log_component(
+                    LogLevel::Info,
+                    "command",
+                    format!("{command} started"),
+                    topic == BaseInputTopic::LogSync,
+                )
+                .await;
+            let (level, result) = match self.handle_command(topic, &message.payload).await {
+                Ok(()) => (LogLevel::Info, "completed"),
+                Err(_) => (LogLevel::Error, "failed"),
+            };
+            let _ = logger
+                .log_component(level, "command", format!("{command} {result}"), false)
                 .await;
         }
         let handler = self
@@ -489,11 +577,15 @@ impl PepeunitClient {
             .input
             .clone();
         if let Some(handler) = handler
-            && let Err(error) = handler(self.clone(), message).await
+            && handler(self.clone(), message).await.is_err()
         {
-            let _ = self
-                .logger()
-                .error(format!("Error processing MQTT message: {error}"))
+            let _ = logger
+                .log_component(
+                    LogLevel::Error,
+                    "mqtt",
+                    "Application input handler failed",
+                    false,
+                )
                 .await;
         }
     }
@@ -506,17 +598,22 @@ impl PepeunitClient {
         match command {
             BackendCommand::Update(update) => self.handle_update(update).await?,
             BackendCommand::EnvUpdate {} => self.download_env(&self.0.env_path).await?,
-            BackendCommand::IoTopicsUpdate {} => self.refresh_io_topics().await?,
-            BackendCommand::LogSync {} => {
-                let entries = self.logger().get_full_log().await?;
-                if !entries.is_empty() {
-                    self.publish_to_topics(
-                        BaseOutputTopic::Log.as_str(),
-                        serde_json::to_vec(&entries)?,
-                    )
-                    .await?;
+            BackendCommand::IoTopicsUpdate {} => {
+                if self.refresh_io_topics().await.is_err() {
+                    let _ = self
+                        .logger()
+                        .log_component(
+                            LogLevel::Warning,
+                            "command",
+                            "IOTopicsUpdate retrying",
+                            true,
+                        )
+                        .await;
+                    sleep(Duration::from_secs(1)).await;
+                    self.refresh_io_topics().await?;
                 }
             }
+            BackendCommand::LogSync {} => self.logger().publish_history().await?,
             BackendCommand::Reset {} => self.restart_program().await?,
         }
         Ok(())
@@ -532,6 +629,10 @@ impl PepeunitClient {
                 "Update requires pu_tag_version, asset_name, and asset_url",
             ));
         }
+        let mut last_update = self.0.firmware_update.lock().await;
+        if last_update.as_ref() == Some(&update) {
+            return Ok(());
+        }
         let handler = self
             .0
             .handlers
@@ -540,44 +641,58 @@ impl PepeunitClient {
             .update
             .clone();
         if let Some(handler) = handler {
-            return handler(self.clone(), update).await;
+            handler(self.clone(), update.clone()).await?;
+        } else {
+            if self.settings().pu_tag_version == update.pu_tag_version {
+                return Ok(());
+            }
+            let directory = tempfile::tempdir()?;
+            let path = directory.path().join("firmware");
+            self.download_update(&update.asset_url, &path).await?;
+            self.update_device_program(&path, &update.pu_tag_version)
+                .await?;
         }
-        let directory = tempfile::tempdir()?;
-        let path = directory.path().join("firmware");
-        self.download_update(&update.asset_url, &path).await?;
-        self.update_device_program(&path, &update.pu_tag_version)
-            .await?;
-        let _ = self.logger().info("Firmware update completed").await;
+        *last_update = Some(update);
         Ok(())
     }
 
-    fn apply_env_update(&self, downloaded: &Path) -> Result<()> {
-        let mut content = fs::read_to_string(downloaded)?;
-        let mut values = file_manager::parse_env(&content)?;
-        let version = match file_manager::read_env(&self.0.env_path) {
-            Ok(values) => values
-                .get("PU_TAG_VERSION")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or_default()
-                .to_owned(),
-            Err(_) => self.settings().pu_tag_version.clone(),
-        };
-        if values
-            .get("PU_TAG_VERSION")
-            .and_then(serde_json::Value::as_str)
-            != Some(&version)
+    async fn apply_settings(&self, next: Settings, content: Option<String>) -> Result<()> {
+        let previous = self.settings();
+        if let Some(mqtt) = &self.0.mqtt
+            && !previous.same_connection(&next)
         {
-            let installed = format!("PU_TAG_VERSION={}\n", serde_json::to_string(&version)?);
-            let remaining: Vec<_> = content
-                .split('\n')
-                .filter(|line| !line.starts_with("PU_TAG_VERSION="))
-                .collect();
-            content = installed + &remaining.join("\n");
-            values.insert("PU_TAG_VERSION".into(), serde_json::Value::String(version));
+            self.0.settings.replace(next.clone());
+            if let Err(error) = mqtt.wait_for_settings(&next).await {
+                self.0.settings.replace((*previous).clone());
+                return Err(error);
+            }
         }
-        let settings = Settings::from_values(values)?;
-        file_manager::write_atomic(&self.0.env_path, content.as_bytes())?;
-        self.0.settings.replace(settings);
+        if let Some(content) = content {
+            let path = self.0.env_path.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                file_manager::write_atomic(&path, content.as_bytes())
+            })
+            .await;
+            if let Err(error) = result.map_err(Error::from).and_then(|result| result) {
+                self.0.settings.replace((*previous).clone());
+                return Err(error);
+            }
+        }
+        self.0.settings.replace(next);
+        Ok(())
+    }
+
+    async fn notify_settings_update(&self) -> Result<()> {
+        let handler = self
+            .0
+            .handlers
+            .read()
+            .expect("Handlers lock poisoned")
+            .settings
+            .clone();
+        if let Some(handler) = handler {
+            handler(self.clone(), self.settings()).await?;
+        }
         Ok(())
     }
 
@@ -587,7 +702,7 @@ impl PepeunitClient {
 
     async fn restart_from(&self, executable: &Path) -> Result<()> {
         self.stop_main_cycle();
-        let _ = self.logger().info("Replacing current process").await;
+        let _ = self.logger().critical("Restarting the Unit process").await;
         replace_process(executable)
     }
 
@@ -616,7 +731,7 @@ fn install_firmware(
     env_path: &Path,
     tag_name: &str,
     executable: &Path,
-) -> Result<Settings> {
+) -> Result<(Settings, bool)> {
     let content = fs::read_to_string(environment)?;
     let settings = Settings::from_env(&content)?;
     if settings.pu_tag_version != tag_name {
@@ -624,8 +739,10 @@ fn install_firmware(
             "The selected tag changed during the update",
         ));
     }
-    if file_manager::is_executable(asset)? {
-        file_manager::replace_executable(asset, executable)?;
+    let native_binary = file_manager::is_executable(asset)?;
+    let mut installation = file_manager::Installation::default();
+    if native_binary {
+        installation.replace_executable(asset, executable)?;
     } else {
         let directory = tempfile::tempdir()?;
         file_manager::extract_pepeunit_archive(asset, directory.path())?;
@@ -650,24 +767,23 @@ fn install_firmware(
         {
             return Err(Error::Firmware("Firmware archive is empty"));
         }
-        file_manager::copy_directory_contents(
-            directory.path(),
-            file_manager::parent_directory(env_path),
-        )?;
+        installation.copy_directory(directory.path(), file_manager::parent_directory(env_path))?;
     }
-    file_manager::write_atomic(env_path, content.as_bytes())?;
-    Ok(settings)
+    installation.write(env_path, content.as_bytes())?;
+    installation.commit();
+    Ok((settings, native_binary))
 }
 
 fn log_publisher(client: Weak<Inner>) -> LogPublisher {
     Arc::new(move |data| {
         let client = client.clone();
         Box::pin(async move {
-            if let Some(client) = client.upgrade() {
-                let _ = PepeunitClient(client)
-                    .publish_to_topics(BaseOutputTopic::Log.as_str(), data)
-                    .await;
-            }
+            let Some(client) = client.upgrade() else {
+                return Ok(false);
+            };
+            PepeunitClient(client)
+                .publish_to_topics(BaseOutputTopic::Log.as_str(), data)
+                .await
         })
     })
 }

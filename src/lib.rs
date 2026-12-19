@@ -19,10 +19,12 @@ pub use error::{Error, Result};
 pub use io_topics::{IoTopic, IoTopics};
 pub use logger::{LogEntry, LogLevel, Logger};
 pub use mqtt::{
-    MqttInputHandler, MqttMessage, MqttOptions, MqttTls, MqttTransport, PepeunitMqttClient, QoS,
+    MqttInputHandler, MqttMessage, MqttOptions, MqttTls, MqttTopicRecovery, MqttTransport,
+    PepeunitMqttClient, QoS,
 };
 pub use rest::{
-    PageRequest, PepeunitRestClient, RestTransport, Unit, UnitIo, UnitIoPage, UnitPage,
+    PageRequest, PepeunitRestClient, RestTransport, SelectedFirmware, Unit, UnitIo, UnitIoPage,
+    UnitPage,
 };
 pub use settings::{Settings, SettingsHandle};
 pub use system_state::{CpuState, MemoryState, NetworkState, SystemState, TimeState};

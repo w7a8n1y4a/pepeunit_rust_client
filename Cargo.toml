@@ -25,10 +25,13 @@ sysinfo = { version = "0.37", default-features = false, features = ["disk", "net
 tar = "0.4"
 tempfile = "3"
 thiserror = "2"
-tokio = { version = "1", features = ["fs", "io-util", "macros", "rt", "sync", "time"] }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "process", "rt", "sync", "time"] }
 uuid = { version = "1", features = ["serde"] }
 yaml-rust2 = { version = "0.13", default-features = false }
 zip = { version = "9", default-features = false, features = ["deflate"] }
+
+[target.'cfg(all(unix, not(target_os = "wasi")))'.dependencies]
+rustix = { version = "1", features = ["fs"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["net", "rt-multi-thread", "signal"] }

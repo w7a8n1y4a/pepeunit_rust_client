@@ -3,7 +3,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use pepeunit_client::{AesGcmCipher, LogLevel, MqttOptions, PageRequest, PepeunitClient};
+use pepeunit_client::{AesGcmCipher, MqttOptions, PageRequest, PepeunitClient};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -12,25 +12,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .cycle_interval(Duration::from_secs(1))
         .build()?;
     client.set_mqtt_input_handler(|client, message| async move {
-        if client.io_topics().input_name(&message.topic) == Some("input_counter") {
-            match std::str::from_utf8(&message.payload)?.parse::<i64>() {
-                Ok(value) => {
-                    client
-                        .logger()
-                        .log(
-                            LogLevel::Debug,
-                            format!("Received input_counter: {value}"),
-                            true,
-                        )
-                        .await?
-                }
-                Err(error) => {
-                    client
-                        .logger()
-                        .error(format!("Expected an integer: {error}"))
-                        .await?
-                }
-            }
+        if client.io_topics().input_name(&message.topic) == Some("input_counter")
+            && std::str::from_utf8(&message.payload)?
+                .parse::<i64>()
+                .is_err()
+        {
+            client.logger().error("Expected an integer counter").await?;
         }
         Ok(())
     })?;
@@ -56,25 +43,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             client
                 .publish_to_topics("output_counter", value.to_string())
                 .await?;
-            client
-                .logger()
-                .log(
-                    LogLevel::Debug,
-                    format!("Sent output_counter: {value}"),
-                    true,
-                )
-                .await
+            Ok(())
         }
     });
     client.connect().await?;
 
     client.set_state_storage("Pepeunit client example").await?;
+    let stored = client.get_state_storage().await? == "Pepeunit client example";
     client
         .logger()
-        .info(format!(
-            "Stored state: {}",
-            client.get_state_storage().await?
-        ))
+        .info(format!("Storage readback matches: {stored}"))
         .await?;
     if let Some(output) = client.io_topics().output.get("output_counter") {
         let inputs = client
@@ -94,10 +72,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let settings = client.settings();
     if !settings.pu_encrypt_key.is_empty() {
         let encrypted = AesGcmCipher::encode("Pepeunit cipher example", &settings.pu_encrypt_key)?;
-        let decoded = AesGcmCipher::decode(&encrypted, &settings.pu_encrypt_key)?;
+        let verified = AesGcmCipher::decode(&encrypted, &settings.pu_encrypt_key)?
+            == "Pepeunit cipher example";
         client
             .logger()
-            .info(format!("Decoded message: {decoded}"))
+            .info(format!("Encryption round trip matches: {verified}"))
             .await?;
     }
 
